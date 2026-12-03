@@ -1,6 +1,7 @@
 package com.rtm516.mcxboxbroadcast.core.configs;
 
 import org.spongepowered.configurate.CommentedConfigurationNode;
+import org.spongepowered.configurate.ConfigurationNode;
 import org.spongepowered.configurate.ConfigurateException;
 import org.spongepowered.configurate.interfaces.InterfaceDefaultOptions;
 import org.spongepowered.configurate.transformation.ConfigurationTransformation;
@@ -37,6 +38,30 @@ public class ConfigLoader {
             .addAction(path("friend-sync", "auto-follow"), rename("auto-friend"))
             .addAction(path("friend-sync", "auto-unfollow"), remove())
             .build())
+        .addVersion(6, ConfigurationTransformation.builder()
+            .addAction(path("session", "ice-port-range"), remove())
+            .build())
+        .addVersion(7, ConfigurationTransformation.builder()
+            .addAction(path("session"), (path, value) -> {
+                ConfigurationNode sessionInfo = value.node("session-info");
+                if (sessionInfo.hasChild("ip")) {
+                    // Standalone, the server address moved out of session-info
+                    value.node("remote-address").set(sessionInfo.node("ip").raw());
+                    value.node("remote-port").set(sessionInfo.node("port").raw());
+                    sessionInfo.removeChild("ip");
+                    sessionInfo.removeChild("port");
+                } else {
+                    // Extension, these were the public address to broadcast so reset them to auto
+                    value.removeChild("remote-address");
+                    value.removeChild("remote-port");
+                }
+                return null;
+            })
+            .build())
+        .addVersion(8, ConfigurationTransformation.empty())
+        .addVersion(9, ConfigurationTransformation.builder()
+            .addAction(path("session", "web-query-fallback"), remove())
+            .build())
         .build();
 
     public static CoreConfig loadConfig(File configFile) throws ConfigurateException {
@@ -51,11 +76,11 @@ public class ConfigLoader {
 
         CoreConfig config = node.get(CoreConfig.class);
 
-        // Keep ordering
-        CommentedConfigurationNode newRoot = CommentedConfigurationNode.root(loader.defaultOptions());
-        newRoot.set(config);
-
         if (originallyEmpty || currentVersion != newVersion) {
+            // Keep ordering
+            CommentedConfigurationNode newRoot = CommentedConfigurationNode.root(loader.defaultOptions());
+            newRoot.set(config);
+
             loader.save(newRoot);
         }
 
