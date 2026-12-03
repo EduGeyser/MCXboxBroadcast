@@ -44,7 +44,7 @@ public class Constants {
 
     public static final int BEDROCK_PROTOCOL_VERSION = 2225;
     // The newest release on BEDROCK_PROTOCOL_VERSION. Joining currently only compares the protocol
-    public static final String BEDROCK_VERSION = "1.26.62";
+    public static final String BEDROCK_VERSION = "1.26.66";
 
     /**
      * Config version for upgrade purposes
