@@ -60,11 +60,11 @@ public class AuthManager {
 
         // A saved sign-in that can't be read or refreshed right now is not gone, so those
         // failures go to the caller, which tries again later
-        BedrockAuthManager saved = loadSavedSignIn(httpClient);
-        if (saved != null) {
+        BedrockAuthManager manager = loadSavedSignIn(httpClient);
+        if (manager != null) {
             try {
-                refreshTokens(saved);
-                use(saved);
+                refreshTokens(manager);
+                use(manager);
                 return true;
             } catch (IOException e) {
                 if (Logger.isInterrupt(e)) {
@@ -76,14 +76,14 @@ public class AuthManager {
                 }
 
                 logger.warn("The saved sign-in is no longer valid, a new sign-in is needed");
+                manager = null;
             }
         }
 
-        // From here on a failure ends the attempt. Trying again on its own would ask for a new
-        // code every time
+        // A failure of the code sign-in ends the attempt. Trying again on its own would ask for
+        // a new code every time
         try {
-            use(signInWithCode(httpClient));
-            return true;
+            manager = signInWithCode(httpClient);
         } catch (InterruptedException e) {
             // The account was stopped or removed while it waited for the code
             Thread.currentThread().interrupt();
@@ -101,8 +101,16 @@ public class AuthManager {
             }
         }
 
-        lastAbandonedSignIn = Instant.now();
-        return false;
+        if (manager == null) {
+            lastAbandonedSignIn = Instant.now();
+            return false;
+        }
+
+        // The sign-in worked and is saved. A failure of the first token requests can pass, so
+        // it goes to the caller like a failed refresh of a saved sign-in
+        refreshTokens(manager);
+        use(manager);
+        return true;
     }
 
     /**
@@ -140,7 +148,13 @@ public class AuthManager {
 
         BedrockAuthManager manager = BedrockAuthManager.create(httpClient, Constants.BEDROCK_VERSION)
             .login(DeviceCodeMsaAuthService::new, deviceCodeCallback);
-        refreshTokens(manager);
+
+        // Save it before anything else can fail, the code can't be used a second time
+        try {
+            storageManager.cache(BedrockAuthManager.toJson(manager).toString());
+        } catch (Exception e) {
+            logger.failure("Failed to save the sign-in to cache.json", e);
+        }
         return manager;
     }
 

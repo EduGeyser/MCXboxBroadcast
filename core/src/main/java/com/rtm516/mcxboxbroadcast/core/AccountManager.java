@@ -75,6 +75,11 @@ public class AccountManager {
         }
 
         for (String id : ids) {
+            // An empty ID would be the account in the root a second time
+            if (id.equals(ROOT_ACCOUNT)) {
+                continue;
+            }
+
             // One account with unusable files must not keep the others from starting
             try {
                 create(id).start();
@@ -154,7 +159,7 @@ public class AccountManager {
             accounts.remove(id, account);
             account.stop();
             if (!hadFiles) {
-                deleteStorage(id, account);
+                deleteStorage(id, account.storageManager());
             }
             logger.warn("Account " + id + " did not finish signing in, so it was not added");
         }
@@ -189,18 +194,24 @@ public class AccountManager {
             return;
         }
 
+        boolean deleted;
         if (account != null) {
             account.stop();
-            deleteStorage(id, account);
+            deleted = deleteStorage(id, account.storageManager());
         } else {
             try {
-                storageManager.subSession(id).cleanup();
-            } catch (IOException | RuntimeException e) {
+                deleted = deleteStorage(id, storageManager.subSession(id));
+            } catch (RuntimeException e) {
                 logger.failure("Failed to delete the files of account " + id, e);
+                deleted = false;
             }
         }
 
-        logger.info("Removed account " + id);
+        if (deleted) {
+            logger.info("Removed account " + id);
+        } else {
+            logger.warn("Removed account " + id + " from the account list, but its folder still holds files. Delete the folder " + id + " in the data folder by hand, it can contain the sign-in");
+        }
     }
 
     /**
@@ -252,11 +263,16 @@ public class AccountManager {
         return account;
     }
 
-    private void deleteStorage(String id, SessionManager account) {
+    /**
+     * @return True if the files of the account are gone
+     */
+    private boolean deleteStorage(String id, StorageManager storage) {
         try {
-            account.storageManager().cleanup();
+            storage.cleanup();
+            return true;
         } catch (IOException | RuntimeException e) {
             logger.failure("Failed to delete the files of account " + id, e);
+            return false;
         }
     }
 

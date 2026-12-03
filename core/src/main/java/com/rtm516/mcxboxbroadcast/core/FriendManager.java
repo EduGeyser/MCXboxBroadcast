@@ -85,6 +85,11 @@ public class FriendManager {
                 throw new XboxFriendsException("Xbox answered the friend list request with status " + response.statusCode() + " and no list");
             }
 
+            // An entry without an XUID would not match anyone in the history either
+            if (xboxFriendsResponse.people.stream().anyMatch(person -> person == null || person.xuid == null)) {
+                throw new XboxFriendsException("Xbox answered the friend list request with an entry that has no XUID");
+            }
+
             people.addAll(xboxFriendsResponse.people);
         } catch (JsonParseException | IOException | InterruptedException e) {
             logger.debug("Friends request response: " + lastResponse);
@@ -137,6 +142,20 @@ public class FriendManager {
 
         // Process the add/remove requests
         callInternalProcess();
+    }
+
+    /**
+     * Drop a removal that is still waiting to be sent. The expiry queues one for a friend that
+     * has not joined for a while, and Xbox can delay it. If the friend joins in the meantime,
+     * they are no longer inactive.
+     *
+     * @param xuid The XUID of the player that joined
+     */
+    public void cancelRemoval(String xuid) {
+        String gamertag = toRemove.remove(xuid);
+        if (gamertag != null) {
+            logger.info("Keeping " + gamertag + " (" + xuid + ") as a friend, they joined before the removal was sent");
+        }
     }
 
     /**

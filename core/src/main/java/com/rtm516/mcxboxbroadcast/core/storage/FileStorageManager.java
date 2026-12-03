@@ -2,13 +2,16 @@ package com.rtm516.mcxboxbroadcast.core.storage;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -47,7 +50,15 @@ public class FileStorageManager implements StorageManager {
             return;
         }
 
-        Files.writeString(filePath, data);
+        // Write to a second file and swap it in, so a write that is cut short can't leave the
+        // sign-in or the account list half written
+        Path temp = filePath.resolveSibling(file + ".tmp");
+        Files.writeString(temp, data);
+        try {
+            Files.move(temp, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(temp, filePath, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
 
@@ -112,7 +123,7 @@ public class FileStorageManager implements StorageManager {
     private Path subSessionFolder(String id) {
         Path root = Paths.get(cacheFolder).toAbsolutePath().normalize();
         Path folder = root.resolve(id).normalize();
-        if (!root.equals(folder.getParent())) {
+        if (!root.equals(folder.getParent()) || !folder.getFileName().toString().equals(id)) {
             throw new IllegalArgumentException("'" + id + "' can't be used as an account ID");
         }
         return folder;
@@ -134,10 +145,15 @@ public class FileStorageManager implements StorageManager {
         close();
 
         Path cache = Paths.get(cacheFolder);
+        if (!Files.exists(cache)) {
+            return;
+        }
+
+        // Children before their folders, and a file that can't be deleted is an error
         try (Stream<Path> files = Files.walk(cache)) {
-            files.map(Path::toFile)
-                .forEach(File::delete);
-            cache.toFile().delete();
+            for (Path path : files.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(path);
+            }
         }
     }
 

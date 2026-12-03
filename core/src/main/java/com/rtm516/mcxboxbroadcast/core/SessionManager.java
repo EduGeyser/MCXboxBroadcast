@@ -237,9 +237,11 @@ public class SessionManager {
             executor.scheduleWithFixedDelay(this::update, interval, interval, TimeUnit.SECONDS);
 
             checkPrivacySettings();
-            setShowcaseImage();
             updatePresence();
             friendManager.init();
+
+            // Last, so a problem with the image can't hold up anything else
+            setShowcaseImage();
         } catch (RejectedExecutionException e) {
             // The account was stopped
         } catch (RuntimeException e) {
@@ -673,6 +675,8 @@ public class SessionManager {
         } catch (IOException e) {
             logger.failure("Failed to record that " + xuid + " joined", e);
         }
+
+        friendManager.cancelRemoval(xuid);
     }
 
     /**
