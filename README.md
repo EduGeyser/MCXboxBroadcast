@@ -38,12 +38,12 @@ The best settings for this image are `1200x675`, quality `90` and chroma subsamp
 This can take a few minutes to update on the Xbox Live servers and show ingame.
 
 ## Multiple accounts
-An Xbox account can have 1000 friends, and a session takes 30 players at a time. Add more accounts to go beyond that. Every account broadcasts the same server and works on its own: it has its own sign-in, its own session and its own friends.
+An Xbox account can have 1000 friends. Add more accounts to go beyond that. Every account broadcasts the same server and works on its own, with its own sign-in, session and friends.
 
 The first account is the one you sign in to during the installation. Add another with `accounts add <account-id>`, where the ID is any name you choose, and sign in with the code from the log. Players can send a friend request to any of the accounts.
 
 ## Commands
-Prefix the commands with `/mcxboxbroadcast`. They only work from the console.
+Prefix the commands with `/mcxboxbroadcast`. These commands only work from the console.
 
 | Command | Description |
 | --- | --- |

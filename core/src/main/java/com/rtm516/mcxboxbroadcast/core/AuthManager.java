@@ -87,7 +87,10 @@ public class AuthManager {
             lastAbandonedSignIn = Instant.now();
             logger.error("The sign-in code expired before anyone used it");
         } catch (IOException e) {
-            if (isExpiredGrant(e)) {
+            if (Logger.isInterrupt(e)) {
+                // The HTTP client reports an interrupt as a failed request
+                logger.info("Sign-in cancelled");
+            } else if (isExpiredGrant(e)) {
                 logger.error("Xbox rejected the new sign-in as well. Sign in with username and password, not a passwordless method");
             } else {
                 logger.failure("Failed to sign in", e);

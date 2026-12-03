@@ -40,8 +40,8 @@ public interface Logger {
             cause = cause.getCause();
         }
 
-        if (cause instanceof InterruptedException) {
-            // Only happens while shutting down
+        if (isInterrupt(cause)) {
+            // Only happens when the account is stopped
             debug(message + ": interrupted");
         } else if (cause instanceof IOException || cause instanceof TimeoutException || cause instanceof BroadcastException) {
             // Some exceptions have no message of their own, so take the first one down the chain
@@ -54,6 +54,18 @@ public interface Logger {
         } else {
             error(message, ex);
         }
+    }
+
+    /**
+     * @return True if the exception is an interrupt, or wraps one as some HTTP clients do
+     */
+    static boolean isInterrupt(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof InterruptedException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
