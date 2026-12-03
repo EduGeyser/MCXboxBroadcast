@@ -26,8 +26,11 @@ import java.net.http.HttpResponse;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -69,6 +72,8 @@ public class SessionManager {
     private RtaWebsocketClient rtaWebsocket;
     private ExpandedSessionInfo sessionInfo;
     private String lastSessionResponse;
+    // Replaced sessions that still have to be closed and left
+    private final List<RetiringSession> retiringSessions = new ArrayList<>();
 
     private volatile boolean stopped;
 
@@ -296,13 +301,16 @@ public class SessionManager {
         }
         sessionInfo.setEndpoint(endpoint);
 
-        String responseBody = putSession(sessionInfo.getSessionId(), Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, nonces)));
+        return parseSession(putSession(sessionInfo.getSessionId(), Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, nonces))));
+    }
+
+    private CreateSessionResponse parseSession(String body) throws SessionUpdateException {
         try {
-            CreateSessionResponse response = Constants.GSON.fromJson(responseBody, CreateSessionResponse.class);
-            if (response == null || response.members() == null) {
-                throw new SessionUpdateException("Xbox answered the session update without a session");
+            CreateSessionResponse session = Constants.GSON.fromJson(body, CreateSessionResponse.class);
+            if (session == null || session.members() == null) {
+                throw new SessionUpdateException("Xbox answered without a session");
             }
-            return response;
+            return session;
         } catch (JsonParseException e) {
             throw new SessionUpdateException("Failed to parse the session response: " + e.getMessage(), e);
         }
@@ -351,6 +359,7 @@ public class SessionManager {
                 }
 
                 replaceSessionIfFull(pushSession());
+                retireSessions();
             }
         } catch (SessionUpdateException e) {
             logger.failure("Failed to update the session, retrying on the next update", e);
@@ -425,6 +434,56 @@ public class SessionManager {
         }
 
         logger.info("Moved to a new session because the old one had " + members + "/30 members. Players in the old session keep playing");
+
+        retiringSessions.add(new RetiringSession(oldSessionId, oldNonces));
+        retireSessions();
+    }
+
+    /**
+     * A replaced session on its way out
+     *
+     * @param sessionId The ID of the session
+     * @param nonces The nonces of its members
+     */
+    private record RetiringSession(String sessionId, Map<String, String> nonces) {
+    }
+
+    /**
+     * Close the replaced sessions and leave them. Nobody answers joins in a session without
+     * this account, so it must not stay joinable. A session that could not be reached stays
+     * queued for the next update. Callers hold the session lock.
+     */
+    private void retireSessions() {
+        Iterator<RetiringSession> iterator = retiringSessions.iterator();
+        while (iterator.hasNext()) {
+            RetiringSession retiring = iterator.next();
+            try {
+                // Closing stops new members. Only a member can write to a session, so this
+                // has to happen before leaving
+                boolean hidden = config.session().hideOldSessions();
+                CreateSessionResponse session = parseSession(putSession(retiring.sessionId(), Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, retiring.nonces(), true, hidden))));
+
+                // A player that got in just before the close still waits for a nonce
+                if (syncNonces(session, retiring.nonces())) {
+                    putSession(retiring.sessionId(), Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, retiring.nonces(), true, hidden)));
+                }
+
+                // A member leaves by setting itself to null. Gson would drop the null, so the
+                // body is written by hand
+                putSession(retiring.sessionId(), "{\"members\":{\"me\":null}}");
+
+                logger.debug("Closed and left the old session " + retiring.sessionId());
+                iterator.remove();
+            } catch (SessionUpdateException e) {
+                if (e.getCause() instanceof IOException) {
+                    logger.failure("Failed to close the old session " + retiring.sessionId() + ", retrying on the next update", e);
+                } else {
+                    // Xbox rejected the write, so trying again would not help
+                    logger.failure("Failed to close the old session " + retiring.sessionId(), e);
+                    iterator.remove();
+                }
+            }
+        }
     }
 
     /**
@@ -447,56 +506,62 @@ public class SessionManager {
                 .GET()
                 .build();
 
-            CreateSessionResponse sessionResponse;
+            CreateSessionResponse session;
             try {
-                HttpResponse<String> getSessionResponse = httpClient.send(getSessionRequest, HttpResponse.BodyHandlers.ofString());
-                sessionResponse = Constants.GSON.fromJson(getSessionResponse.body(), CreateSessionResponse.class);
-            } catch (JsonParseException | IOException | InterruptedException e) {
+                session = parseSession(httpClient.send(getSessionRequest, HttpResponse.BodyHandlers.ofString()).body());
+            } catch (IOException | InterruptedException e) {
                 throw new SessionUpdateException(e.getMessage(), e);
             }
 
-            if (sessionResponse == null || sessionResponse.members() == null) {
-                throw new SessionUpdateException("Xbox answered without a session");
-            }
-
-            // Collect active XUIDs from the session
-            Set<String> activeXuids = new HashSet<>();
-            for (SessionMember member : sessionResponse.members().values()) {
-                activeXuids.add(member.constants().get("system").xuid());
-            }
-
-            // Remove our own xuid
-            activeXuids.remove(sessionInfo.getXuid());
-
-            // Remove stale nonces
-            boolean hasChanges = nonces.keySet().retainAll(activeXuids);
-
-            for (String xuid : activeXuids) {
-                if (!nonces.containsKey(xuid)) {
-                    byte[] bytes = new byte[8];
-                    NONCE_RANDOM.nextBytes(bytes);
-                    StringBuilder hex = new StringBuilder(16);
-                    for (byte b : bytes) {
-                        hex.append(String.format("%02x", b));
-                    }
-
-                    nonces.put(xuid, hex.toString());
-
-                    logger.debug("Generated nonce for XUID " + xuid + ": " + hex);
-
-                    // A new nonce means a player joined through the Xbox session, the only
-                    // join path the friend expiry tracks
-                    recordJoin(xuid);
-
-                    hasChanges = true;
-                }
-            }
-
             // Only update the session properties if something changed
-            if (hasChanges) {
+            if (syncNonces(session, nonces)) {
                 replaceSessionIfFull(pushSession());
             }
         }
+    }
+
+    /**
+     * Bring the nonces in line with the members of a session
+     *
+     * @param session The session as Xbox has it
+     * @param nonces The nonces of that session, which this changes
+     * @return True if the nonces changed
+     */
+    private boolean syncNonces(CreateSessionResponse session, Map<String, String> nonces) {
+        // Collect active XUIDs from the session
+        Set<String> activeXuids = new HashSet<>();
+        for (SessionMember member : session.members().values()) {
+            activeXuids.add(member.constants().get("system").xuid());
+        }
+
+        // Remove our own xuid
+        activeXuids.remove(sessionInfo.getXuid());
+
+        // Remove stale nonces
+        boolean hasChanges = nonces.keySet().retainAll(activeXuids);
+
+        for (String xuid : activeXuids) {
+            if (!nonces.containsKey(xuid)) {
+                byte[] bytes = new byte[8];
+                NONCE_RANDOM.nextBytes(bytes);
+                StringBuilder hex = new StringBuilder(16);
+                for (byte b : bytes) {
+                    hex.append(String.format("%02x", b));
+                }
+
+                nonces.put(xuid, hex.toString());
+
+                logger.debug("Generated nonce for XUID " + xuid + ": " + hex);
+
+                // A new nonce means a player joined through the Xbox session, the only
+                // join path the friend expiry tracks
+                recordJoin(xuid);
+
+                hasChanges = true;
+            }
+        }
+
+        return hasChanges;
     }
 
     /**

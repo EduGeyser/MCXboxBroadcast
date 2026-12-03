@@ -33,6 +33,13 @@ public interface CoreConfig {
         @DefaultNumeric(30)
         @NumericRange(from = 20, to = Integer.MAX_VALUE)
         int updateInterval();
+
+        @Comment("""
+            When the session fills up a new one is created and the old one is closed
+            true: Players in the old session lose the friends of friends tag, so their friends can't see the server
+            false: Players in the old session keep the friends of friends tag, but their friends get an error when trying to join""")
+        @DefaultBoolean(true)
+        boolean hideOldSessions();
     }
 
     @ConfigSerializable
