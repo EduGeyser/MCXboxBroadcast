@@ -1,7 +1,13 @@
 package com.rtm516.mcxboxbroadcast.core;
 
+import com.rtm516.mcxboxbroadcast.core.exceptions.BroadcastException;
+
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 
 /**
  * A basic logger interface to allow for custom logger implementations and wrappers
@@ -18,6 +24,33 @@ public interface Logger {
     void debug(String message);
 
     Logger prefixed(String prefixString);
+
+    /**
+     * Log a failure as one warning line when the exception explains itself, which is the case
+     * for network errors, timeouts and the extension's own exceptions. Their stack trace only
+     * shows where the request was sent, so it goes to the debug log. Anything else is
+     * unexpected and keeps its stack trace.
+     *
+     * @param message What failed, and what happens next if it is retried
+     * @param ex The exception that caused the failure
+     */
+    default void failure(String message, Throwable ex) {
+        Throwable cause = ex;
+        while ((cause instanceof ExecutionException || cause instanceof CompletionException) && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+
+        if (cause instanceof InterruptedException) {
+            // Only happens while shutting down
+            debug(message + ": interrupted");
+        } else if (cause instanceof IOException || cause instanceof TimeoutException || cause instanceof BroadcastException) {
+            String reason = cause.getMessage();
+            warn(message + ": " + (reason == null || reason.isBlank() ? cause.getClass().getSimpleName() : reason));
+            debug(getStackTrace(ex));
+        } else {
+            error(message, ex);
+        }
+    }
 
     /**
      * Helper to get the stack trace as a string
