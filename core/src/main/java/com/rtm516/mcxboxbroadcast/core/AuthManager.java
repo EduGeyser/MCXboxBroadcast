@@ -34,7 +34,7 @@ public class AuthManager {
     public AuthManager(NotificationManager notificationManager, StorageManager storageManager, Logger logger) {
         this.notificationManager = notificationManager;
         this.storageManager = storageManager;
-        this.logger = logger.prefixed("Auth");
+        this.logger = logger;
 
         this.authManager = null;
     }
@@ -102,7 +102,7 @@ public class AuthManager {
                 return;
             }
 
-            // The login was cancelled, such as by removing the sub-session
+            // The login was cancelled, such as by removing the account
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
                 logger.info("Login cancelled");
@@ -157,14 +157,25 @@ public class AuthManager {
     }
 
     /**
+     * @return True once the account is signed in
+     */
+    public boolean isSignedIn() {
+        return authManager != null;
+    }
+
+    /**
      * Get the authenticated BedrockAuthManager.
      * Initializes the manager if it hasn't been already.
      *
-     * @return The BedrockAuthManager
+     * @return The BedrockAuthManager, or null if the sign-in failed or was cancelled
      */
     public BedrockAuthManager getManager() {
         if (authManager == null) {
             initialise(false);
+        }
+
+        if (authManager == null) {
+            return null;
         }
 
         try {

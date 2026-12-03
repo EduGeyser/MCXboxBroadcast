@@ -6,23 +6,19 @@ import java.util.regex.Pattern;
 public class SessionInfo {
     private static final Pattern COLOR_PATTERN = Pattern.compile("\u00A7[\\w]");
 
-    private String hostName;
-    private String worldName;
+    private String hostName = "";
+    private String worldName = "";
     private int players;
     private int maxPlayers;
-    private String ip;
-    private int port;
 
     public SessionInfo() {
     }
 
-    public SessionInfo(String hostName, String worldName, int players, int maxPlayers, String ip, int port) {
+    public SessionInfo(String hostName, String worldName, int players, int maxPlayers) {
         this.hostName = hostName;
         this.worldName = worldName;
         this.players = players;
         this.maxPlayers = maxPlayers;
-        this.ip = ip;
-        this.port = port;
     }
 
     public String getHostName() {
@@ -73,24 +69,8 @@ public class SessionInfo {
         this.maxPlayers = maxPlayers;
     }
 
-    public String getIp() {
-        return ip;
-    }
-
-    public void setIp(String ip) {
-        this.ip = ip;
-    }
-
-    public int getPort() {
-        return port;
-    }
-
-    public void setPort(int port) {
-        this.port = port;
-    }
-
     public SessionInfo copy() {
-        return new SessionInfo(hostName, worldName, players, maxPlayers, ip, port);
+        return new SessionInfo(hostName, worldName, players, maxPlayers);
     }
 
     private static String removeColorCodes(String string) {

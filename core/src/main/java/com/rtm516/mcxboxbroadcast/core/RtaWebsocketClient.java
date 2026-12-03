@@ -12,7 +12,7 @@ import java.util.concurrent.CompletableFuture;
  * Handle the connection and authentication with the RTA websocket
  */
 public class RtaWebsocketClient extends WebSocketClient {
-    private final SessionManagerCore sessionManager;
+    private final SessionManager sessionManager;
 
     private String connectionId;
     private final Logger logger;
@@ -25,7 +25,7 @@ public class RtaWebsocketClient extends WebSocketClient {
      *
      * @param sessionManager The session manager this websocket is for
      */
-    public RtaWebsocketClient(SessionManagerCore sessionManager) {
+    public RtaWebsocketClient(SessionManager sessionManager) {
         super(Constants.RTA_WEBSOCKET);
         addHeader("Authorization", sessionManager.getTokenHeader());
         this.sessionManager = sessionManager;

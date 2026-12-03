@@ -1,16 +1,16 @@
 package com.rtm516.mcxboxbroadcast.bootstrap.geyser;
 
+import com.rtm516.mcxboxbroadcast.core.AccountManager;
+import com.rtm516.mcxboxbroadcast.core.BroadcastSource;
 import com.rtm516.mcxboxbroadcast.core.BuildData;
 import com.rtm516.mcxboxbroadcast.core.Constants;
+import com.rtm516.mcxboxbroadcast.core.Endpoint;
 import com.rtm516.mcxboxbroadcast.core.Logger;
 import com.rtm516.mcxboxbroadcast.core.SessionInfo;
-import com.rtm516.mcxboxbroadcast.core.SessionManager;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.notifications.SlackNotificationManager;
-import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
-import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
 import com.rtm516.mcxboxbroadcast.core.storage.FileStorageManager;
 import org.cloudburstmc.protocol.bedrock.BedrockPong;
@@ -23,18 +23,23 @@ import org.geysermc.geyser.api.event.lifecycle.GeyserDefineCommandsEvent;
 import org.geysermc.geyser.api.event.lifecycle.GeyserPostInitializeEvent;
 import org.geysermc.geyser.api.event.lifecycle.GeyserShutdownEvent;
 import org.geysermc.geyser.api.extension.Extension;
+import org.geysermc.geyser.api.network.NethernetManager;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 
-public class MCXboxBroadcastExtension implements Extension {
+public class MCXboxBroadcastExtension implements Extension, BroadcastSource {
     Logger logger;
     NotificationManager notificationManager;
-    SessionManager sessionManager;
-    SessionInfo sessionInfo;
+    AccountManager accountManager;
     CoreConfig config;
+
+    // The last known server values, guarded by the object itself. A failed ping keeps them
+    private final SessionInfo sessionInfo = new SessionInfo();
+    private boolean hasSessionInfo;
 
     @Subscribe
     public void onCommandDefine(GeyserDefineCommandsEvent event) {
@@ -43,12 +48,12 @@ public class MCXboxBroadcastExtension implements Extension {
             .name("restart")
             .description("Restart the connection to Xbox Live.")
             .executor((source, command, args) -> {
-                if (!source.isConsole()) {
-                    source.sendMessage("This command can only be ran from the console.");
+                if (!canRun(source)) {
                     return;
                 }
 
-                restart();
+                accountManager.shutdown();
+                startAccounts();
             })
             .build());
 
@@ -57,45 +62,43 @@ public class MCXboxBroadcastExtension implements Extension {
             .name("dumpsession")
             .description("Dump the current session to json files.")
             .executor((source, command, args) -> {
-                if (!source.isConsole()) {
-                    source.sendMessage("This command can only be ran from the console.");
+                if (!canRun(source)) {
                     return;
                 }
 
-                logger.info("Dumping session responses to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
+                logger.info("Dumping session responses to 'lastSessionResponse.json' and 'currentSessionResponse.json' in each account's folder");
 
-                sessionManager.dumpSession();
+                accountManager.dumpSessions();
             })
             .build());
 
         event.register(Command.builder(this)
             .source(CommandSource.class)
             .name("accounts")
-            .description("Manage sub-accounts.")
+            .description("Manage the accounts that broadcast the server.")
             .executor((source, command, args) -> {
-                if (!source.isConsole()) {
-                    source.sendMessage("This command can only be ran from the console.");
+                if (!canRun(source)) {
                     return;
                 }
 
                 if (args.length < 2) {
                     if (args.length == 1 && args[0].equalsIgnoreCase("list")) {
-                        sessionManager.listSessions();
+                        accountManager.listAccounts();
                         return;
                     }
 
                     source.sendMessage("Usage:");
                     source.sendMessage("accounts list");
-                    source.sendMessage("accounts add/remove <sub-session-id>");
+                    source.sendMessage("accounts add/remove <account-id>");
                     return;
                 }
 
                 switch (args[0].toLowerCase()) {
                     case "add":
-                        sessionManager.addSubSession(args[1]);
+                        accountManager.addAccount(args[1]);
                         break;
                     case "remove":
-                        sessionManager.removeSubSession(args[1]);
+                        accountManager.removeAccount(args[1]);
                         break;
                     default:
                         source.sendMessage("Unknown accounts command: " + args[0]);
@@ -113,14 +116,18 @@ public class MCXboxBroadcastExtension implements Extension {
             .build());
     }
 
-    private void restart() {
-        sessionManager.shutdown();
+    private boolean canRun(CommandSource source) {
+        if (!source.isConsole()) {
+            source.sendMessage("This command can only be ran from the console.");
+            return false;
+        }
 
-        // Create a new session manager, but reuse the notification manager as config hasn't been reloaded
-        sessionManager = new SessionManager(new FileStorageManager(this.dataFolder().toString(), this.dataFolder().resolve("screenshot.jpg").toString()), notificationManager, logger);
+        if (accountManager == null) {
+            source.sendMessage("The extension did not start, check the log for the reason.");
+            return false;
+        }
 
-        // Pull onto another thread so we don't hang the main thread
-        sessionManager.scheduledThread().execute(this::createSession);
+        return true;
     }
 
     @Subscribe
@@ -150,7 +157,7 @@ public class MCXboxBroadcastExtension implements Extension {
         }
 
         // Start Nethernet via Geyser's API
-        var nethernet = this.geyserApi().nethernetManager();
+        NethernetManager nethernet = this.geyserApi().nethernetManager();
         if (nethernet == null) {
             logger.error("Nethernet transport is not available. Extension will not start.");
             this.disable();
@@ -166,112 +173,78 @@ public class MCXboxBroadcastExtension implements Extension {
         // TODO Support multiple notification types
         notificationManager = new SlackNotificationManager(logger, config.notifications());
 
-        // Create the session manager
-        sessionManager = new SessionManager(new FileStorageManager(this.dataFolder().toString(), this.dataFolder().resolve("screenshot.jpg").toString()), notificationManager, logger);
+        startAccounts();
+    }
 
-        // Pull onto another thread so we don't hang the main thread
-        sessionManager.scheduledThread().execute(() -> {
-            // Sign in before the ping. At extension start Geyser is still inside its own startup
-            // and answers pings with the config values. The sign-in takes several round trips,
-            // so after it Geyser has finished starting and the ping returns the values clients
-            // see (MOTD and player count passthrough applied). Clients cache the session card
-            // until they restart, so the first values must already be correct. Only fall back
-            // to the config when the ping fails.
-            sessionManager.getTokenHeader();
-
-            SessionInfo info = new SessionInfo();
-            BedrockPong pong = pingGeyser();
-            if (pong != null) {
-                applyPong(info, pong);
-            } else {
-                logger.warn("Geyser did not answer a ping, the session starts with the config values");
-                info.setHostName(this.geyserApi().bedrockListener().secondaryMotd());
-                info.setWorldName(this.geyserApi().bedrockListener().primaryMotd());
-                info.setPlayers(this.geyserApi().onlineConnections().size());
-                info.setMaxPlayers(GeyserImpl.getInstance().config().motd().maxPlayers()); // TODO Find API equivalent
-            }
-
-            // Fallback to the gamertag if the host name is empty
-            if (info.getHostName().isEmpty()) {
-                info.setHostName(sessionManager.getGamertag());
-            }
-
-            sessionInfo = info;
-            createSession();
-        });
+    private void startAccounts() {
+        accountManager = new AccountManager(new FileStorageManager(this.dataFolder().toString(), this.dataFolder().resolve("screenshot.jpg").toString()), notificationManager, logger, config, this);
+        accountManager.start();
     }
 
     @Subscribe
     public void onShutdown(GeyserShutdownEvent event) {
-        sessionManager.shutdown();
+        if (accountManager != null) {
+            accountManager.shutdown();
+        }
     }
 
     @Subscribe
     public void onBedrockPing(GeyserBedrockPingEvent event) {
-        if (sessionInfo == null) {
-            return;
-        }
-
-        // Fallback to the gamertag if the host name is empty
-        String hostName = event.secondaryMotd();
-        if (hostName == null || hostName.isEmpty()) {
-            hostName = sessionManager.getGamertag();
-        }
-
         // Allows support for motd and player count passthrough
-        sessionInfo.setHostName(hostName);
-        sessionInfo.setWorldName(event.primaryMotd());
-        
-        sessionInfo.setPlayers(event.playerCount());
-        sessionInfo.setMaxPlayers(event.maxPlayerCount());
-
-        // Fallback to the gamertag if the host name is empty
-        if (sessionInfo.getHostName().isEmpty()) {
-            sessionInfo.setHostName(sessionManager.getGamertag());
+        synchronized (sessionInfo) {
+            sessionInfo.setHostName(event.secondaryMotd());
+            sessionInfo.setWorldName(event.primaryMotd());
+            sessionInfo.setPlayers(event.playerCount());
+            sessionInfo.setMaxPlayers(event.maxPlayerCount());
+            hasSessionInfo = true;
         }
     }
 
-
-    private void createSession() {
-        // Use Geyser's shared Nethernet info
-        var nethernet = this.geyserApi().nethernetManager();
-        String connectionId = nethernet != null ? nethernet.getConnectionId() : null;
-        String pmsgId = nethernet != null ? nethernet.getPmsgId() : null;
-
-        // Create the Xbox session
-        sessionManager.restartCallback(this::restart);
-        try {
-            boolean initialized = sessionManager.init(sessionInfo, config.friendSync(), connectionId, pmsgId);
-            if (!initialized) {
-                this.setEnabled(false);
-                return;
-            }
-        } catch (SessionCreationException | SessionUpdateException e) {
-            // A stalled RTA handshake here used to leave the extension without a
-            // session until the next restart. Keep trying like checkConnection does.
-            int retrySeconds = config.session().updateInterval();
-            sessionManager.logger().error("Failed to create xbox session, retrying in " + retrySeconds + " seconds", e);
-            sessionManager.scheduledThread().schedule(this::createSession, retrySeconds, TimeUnit.SECONDS);
-            return;
-        }
-
-        // Start the update timer
-        sessionManager.scheduledThread().scheduleWithFixedDelay(this::tick, config.session().updateInterval(), config.session().updateInterval(), TimeUnit.SECONDS);
-    }
-
-    private void tick() {
-        // Refresh from Geyser before each update so the session follows the server even when no
-        // client pings it. A failed ping keeps the last known values.
+    /**
+     * Ping Geyser on each call, so the session follows the server even when no client pings it.
+     * Geyser applies the MOTD and player count passthrough to the pong, so these are the
+     * values clients see.
+     */
+    @Override
+    public SessionInfo sessionInfo() {
+        // Ping without holding the lock. Geyser raises the ping event for this ping too, and it
+        // only answers once the event handler returned
         BedrockPong pong = pingGeyser();
-        if (pong != null) {
-            applyPong(sessionInfo, pong);
+
+        synchronized (sessionInfo) {
+            if (pong != null) {
+                sessionInfo.setHostName(pong.subMotd());
+                sessionInfo.setWorldName(pong.motd());
+                sessionInfo.setPlayers(pong.playerCount());
+                sessionInfo.setMaxPlayers(pong.maximumPlayerCount());
+                hasSessionInfo = true;
+            } else if (!hasSessionInfo) {
+                logger.warn("Geyser did not answer a ping, the session starts with the config values");
+                sessionInfo.setHostName(this.geyserApi().bedrockListener().secondaryMotd());
+                sessionInfo.setWorldName(this.geyserApi().bedrockListener().primaryMotd());
+                sessionInfo.setPlayers(this.geyserApi().onlineConnections().size());
+                sessionInfo.setMaxPlayers(GeyserImpl.getInstance().config().motd().maxPlayers()); // TODO Find API equivalent
+                hasSessionInfo = true;
+            }
+
+            return sessionInfo.copy();
+        }
+    }
+
+    @Override
+    public Endpoint endpoint() {
+        NethernetManager nethernet = this.geyserApi().nethernetManager();
+        if (nethernet == null) {
+            return null;
         }
 
-        try {
-            sessionManager.updateSession(sessionInfo);
-        } catch (SessionUpdateException e) {
-            sessionManager.logger().error("Failed to update session information!", e);
+        // Geyser has no pmsgId until its signaling connection has authenticated
+        String pmsgId = nethernet.getPmsgId();
+        if (pmsgId == null) {
+            return null;
         }
+
+        return new Endpoint(new BigInteger(nethernet.getConnectionId()), pmsgId);
     }
 
     /**
@@ -293,20 +266,5 @@ public class MCXboxBroadcastExtension implements Extension {
             logger.debug("Failed to ping Geyser: " + e.getMessage());
             return null;
         }
-    }
-
-    /**
-     * Copy the values clients see from the pong into the session information.
-     */
-    private void applyPong(SessionInfo info, BedrockPong pong) {
-        String hostName = pong.subMotd();
-        if (hostName == null || hostName.isEmpty()) {
-            hostName = sessionManager.getGamertag();
-        }
-
-        info.setHostName(hostName);
-        info.setWorldName(pong.motd());
-        info.setPlayers(pong.playerCount());
-        info.setMaxPlayers(pong.maximumPlayerCount());
     }
 }

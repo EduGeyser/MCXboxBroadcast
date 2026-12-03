@@ -1,46 +1,38 @@
 package com.rtm516.mcxboxbroadcast.core;
 
 import java.math.BigInteger;
-import java.util.Random;
 import java.util.UUID;
 
+/**
+ * Everything one account's session advertises: the shared server values plus the account's
+ * own identity in the session
+ */
 public class ExpandedSessionInfo extends SessionInfo {
-    private static final Random RANDOM = new Random();
-
-    private String connectionId;
-    private String xuid;
-    private String rakNetGUID;
-    private String sessionId;
-    private String handleId;
+    private String connectionId = "";
+    private String xuid = "";
+    private String sessionId = UUID.randomUUID().toString();
 
     private BigInteger netherNetId;
-    private String deviceId;
     private String pmsgId;
 
-    ExpandedSessionInfo(String connectionId, String xuid, SessionInfo sessionInfo) {
-        this.connectionId = connectionId;
-        this.xuid = xuid;
-        this.rakNetGUID = "";
-
-        this.sessionId = UUID.randomUUID().toString();
-        this.netherNetId = BigInteger.valueOf(Math.abs(RANDOM.nextLong()));
-        this.deviceId = UUID.randomUUID().toString();
-
-        setHostName(sessionInfo.getHostName().isEmpty() ? "MCXboxBroadcast" : sessionInfo.getHostName());
-        setWorldName(sessionInfo.getWorldName().isEmpty() ? getHostName() : sessionInfo.getWorldName());
-        setPlayers(sessionInfo.getPlayers());
-        setMaxPlayers(sessionInfo.getMaxPlayers());
-        setIp(sessionInfo.getIp());
-        setPort(sessionInfo.getPort());
+    /**
+     * @param sessionInfo The server values to advertise
+     * @param fallbackHostName The host name to show when the server has none
+     */
+    ExpandedSessionInfo(SessionInfo sessionInfo, String fallbackHostName) {
+        updateSessionInfo(sessionInfo, fallbackHostName);
     }
 
-    public void updateSessionInfo(SessionInfo sessionInfo) {
-        setHostName(sessionInfo.getHostName().isEmpty() ? "MCXboxBroadcast" : sessionInfo.getHostName());
+    public void updateSessionInfo(SessionInfo sessionInfo, String fallbackHostName) {
+        setHostName(sessionInfo.getHostName().isEmpty() ? fallbackHostName : sessionInfo.getHostName());
         setWorldName(sessionInfo.getWorldName().isEmpty() ? getHostName() : sessionInfo.getWorldName());
         setPlayers(sessionInfo.getPlayers());
         setMaxPlayers(sessionInfo.getMaxPlayers());
-        setIp(sessionInfo.getIp());
-        setPort(sessionInfo.getPort());
+    }
+
+    public void setEndpoint(Endpoint endpoint) {
+        this.netherNetId = endpoint.netherNetId();
+        this.pmsgId = endpoint.pmsgId();
     }
 
     public String getConnectionId() {
@@ -59,14 +51,6 @@ public class ExpandedSessionInfo extends SessionInfo {
         this.xuid = xuid;
     }
 
-    public String getRakNetGUID() {
-        return rakNetGUID;
-    }
-
-    public void setRakNetGUID(String rakNetGUID) {
-        this.rakNetGUID = rakNetGUID;
-    }
-
     public String getSessionId() {
         return sessionId;
     }
@@ -79,27 +63,7 @@ public class ExpandedSessionInfo extends SessionInfo {
         return netherNetId;
     }
 
-    public void setNetherNetId(BigInteger netherNetId) {
-        this.netherNetId = netherNetId;
-    }
-
-    public String getDeviceId() {
-        return deviceId;
-    }
-
-    public String getHandleId() {
-        return handleId;
-    }
-
-    public void setHandleId(String handleId) {
-        this.handleId = handleId;
-    }
-
     public String getPmsgId() {
         return pmsgId;
-    }
-
-    public void setPmsgId(String pmsgId) {
-        this.pmsgId = pmsgId;
     }
 }

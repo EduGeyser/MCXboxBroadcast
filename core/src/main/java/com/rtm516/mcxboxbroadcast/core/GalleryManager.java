@@ -21,9 +21,9 @@ import java.util.zip.CRC32;
 public class GalleryManager {
     private final HttpClient httpClient;
     private final Logger logger;
-    private final SessionManagerCore sessionManager;
+    private final SessionManager sessionManager;
 
-    public GalleryManager(HttpClient httpClient, Logger logger, SessionManagerCore sessionManager) {
+    public GalleryManager(HttpClient httpClient, Logger logger, SessionManager sessionManager) {
         this.httpClient = httpClient;
         this.logger = logger;
         this.sessionManager = sessionManager;

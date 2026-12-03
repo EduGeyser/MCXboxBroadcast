@@ -35,7 +35,7 @@ public class FriendManager {
 
     private final HttpClient httpClient;
     private final Logger logger;
-    private final SessionManagerCore sessionManager;
+    private final SessionManager sessionManager;
     private final Map<String, String> toAdd;
     private final Map<String, String> toRemove;
 
@@ -44,7 +44,7 @@ public class FriendManager {
     private boolean initialInvite;
     private boolean autoFriend = true;
 
-    public FriendManager(HttpClient httpClient, Logger logger, SessionManagerCore sessionManager) {
+    public FriendManager(HttpClient httpClient, Logger logger, SessionManager sessionManager) {
         this.httpClient = httpClient;
         this.logger = logger;
         this.sessionManager = sessionManager;

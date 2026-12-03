@@ -24,6 +24,11 @@ public interface StorageManager {
 
     void cleanup() throws IOException;
 
+    /**
+     * Release the open files. The storage can't be used afterwards.
+     */
+    void close();
+
     PlayerHistoryStorage playerHistory();
 
     interface PlayerHistoryStorage {
@@ -31,6 +36,7 @@ public interface StorageManager {
         Instant lastSeen(String xuid) throws IOException;
         void lastSeen(String xuid, Instant lastSeen) throws IOException;
         void clear(String xuid) throws IOException;
+        void close();
         Map<String, Instant> all() throws IOException;
     }
 }

@@ -42,6 +42,10 @@ public class Constants {
 
     public static final int MAX_FRIENDS = 1000;
 
+    // The session template allows 30 members. Replace the session before that, so joins that
+    // are in progress still fit
+    public static final int SESSION_REPLACE_MEMBER_COUNT = 28;
+
     public static final int BEDROCK_PROTOCOL_VERSION = 2225;
     // The newest release on BEDROCK_PROTOCOL_VERSION. Joining currently only compares the protocol
     public static final String BEDROCK_VERSION = "1.26.66";

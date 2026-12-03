@@ -102,7 +102,15 @@ public class FileStorageManager implements StorageManager {
     }
 
     @Override
+    public void close() {
+        playerHistoryStorage.close();
+    }
+
+    @Override
     public void cleanup() throws IOException {
+        // An open database can't be deleted on Windows
+        close();
+
         Path cache = Paths.get(cacheFolder);
         try (Stream<Path> files = Files.walk(cache)) {
             files.map(Path::toFile)
@@ -141,6 +149,14 @@ public class FileStorageManager implements StorageManager {
         @Override
         public boolean isFirstRun() {
             return firstRun;
+        }
+
+        @Override
+        public void close() {
+            try {
+                connection.close();
+            } catch (Exception ignored) {
+            }
         }
 
         @Override
