@@ -350,6 +350,14 @@ public class FriendManager {
                             logger.info("Added " + entry.getValue() + " (" + entry.getKey() + ") as a friend");
                             sendInvite(entry.getKey());
 
+                            // Start their expiry period now. Without a record the expiry check
+                            // would not see them until the next restart
+                            try {
+                                sessionManager.storageManager().playerHistory().lastSeen(entry.getKey(), Instant.now());
+                            } catch (IOException e) {
+                                logger.failure("Failed to record when " + entry.getValue() + " (" + entry.getKey() + ") was added", e);
+                            }
+
                             // Add the user to the cache
                             if (lastFriendCache.stream().noneMatch(p -> p.xuid.equals(entry.getKey()))) {
                                 PeopleResponse.Person friend = new PeopleResponse.Person();
