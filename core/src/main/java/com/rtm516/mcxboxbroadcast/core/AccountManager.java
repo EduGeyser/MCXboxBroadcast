@@ -63,10 +63,18 @@ public class AccountManager {
      * Start the account in the data folder root and every saved account. This returns at once,
      * each account signs in on its own thread.
      */
-    public void start() {
+    public synchronized void start() {
         create(ROOT_ACCOUNT).start();
 
-        for (String id : savedIds()) {
+        Set<String> ids;
+        try {
+            ids = savedIds();
+        } catch (IOException e) {
+            logger.failure("Failed to load the account list, so only the account in the data folder root starts", e);
+            return;
+        }
+
+        for (String id : ids) {
             // One account with unusable files must not keep the others from starting
             try {
                 create(id).start();
@@ -79,7 +87,7 @@ public class AccountManager {
     /**
      * Stop every account
      */
-    public void shutdown() {
+    public synchronized void shutdown() {
         for (SessionManager account : accounts.values()) {
             account.stop();
         }
@@ -93,14 +101,19 @@ public class AccountManager {
      *
      * @param id The ID to give the account
      */
-    public void addAccount(String id) {
+    public synchronized void addAccount(String id) {
         if (!VALID_ID.matcher(id).matches()) {
             logger.error("An account ID can only contain letters, numbers, '-' and '_'");
             return;
         }
 
-        if (accounts.containsKey(id) || savedIds().contains(id)) {
-            logger.error("An account with the ID " + id + " already exists");
+        try {
+            if (accounts.containsKey(id) || savedIds().contains(id)) {
+                logger.error("An account with the ID " + id + " already exists");
+                return;
+            }
+        } catch (IOException e) {
+            logger.failure("Failed to load the account list, so no account can be added", e);
             return;
         }
 
@@ -117,24 +130,34 @@ public class AccountManager {
         unsaved.put(id, account);
 
         logger.info("Starting the sign-in for account " + id);
-        account.start().thenAccept(signedIn -> {
-            // Removed while it was signing in. The check is for this attempt, a later one may
-            // use the same ID
-            if (!unsaved.remove(id, account)) {
-                return;
-            }
+        account.start().thenAccept(signedIn -> finishAdd(id, account, signedIn, hadFiles));
+    }
 
-            if (signedIn) {
+    /**
+     * Save a new account once it is signed in, or drop it if the sign-in did not finish.
+     * Synchronized like the commands, so it can't interleave with a remove or another add.
+     */
+    private synchronized void finishAdd(String id, SessionManager account, boolean signedIn, boolean hadFiles) {
+        // Removed while it was signing in. The check is for this attempt, a later one may use
+        // the same ID
+        if (!unsaved.remove(id, account)) {
+            return;
+        }
+
+        if (signedIn) {
+            try {
                 updateSavedIds(ids -> ids.add(id));
-            } else {
-                accounts.remove(id, account);
-                account.stop();
-                if (!hadFiles) {
-                    deleteStorage(id, account);
-                }
-                logger.warn("Account " + id + " did not finish signing in, so it was not added");
+            } catch (IOException e) {
+                logger.failure("Failed to save account " + id + " to the account list. It runs now, but will be missing after a restart", e);
             }
-        });
+        } else {
+            accounts.remove(id, account);
+            account.stop();
+            if (!hadFiles) {
+                deleteStorage(id, account);
+            }
+            logger.warn("Account " + id + " did not finish signing in, so it was not added");
+        }
     }
 
     /**
@@ -142,17 +165,25 @@ public class AccountManager {
      *
      * @param id The ID of the account to remove
      */
-    public void removeAccount(String id) {
-        if (!VALID_ID.matcher(id).matches() && !savedIds().contains(id)) {
+    public synchronized void removeAccount(String id) {
+        if (id.equals(ROOT_ACCOUNT)) {
             logger.error("There is no account with the ID " + id);
+            return;
+        }
+
+        // Take it off the saved list first. If that fails nothing else is touched, so the list
+        // and the files stay in step. An account that failed to start is saved but not running
+        boolean wasSaved;
+        try {
+            wasSaved = updateSavedIds(ids -> ids.remove(id));
+        } catch (IOException e) {
+            logger.failure("Failed to update the account list, so the account was not removed", e);
             return;
         }
 
         SessionManager account = accounts.remove(id);
         unsaved.remove(id);
 
-        // An account that failed to start is saved but not running
-        boolean wasSaved = updateSavedIds(ids -> ids.remove(id));
         if (account == null && !wasSaved) {
             logger.error("There is no account with the ID " + id);
             return;
@@ -229,15 +260,20 @@ public class AccountManager {
         }
     }
 
-    private Set<String> savedIds() {
+    /**
+     * @return The saved account IDs
+     * @throws IOException If the list can't be read. Callers must not treat that as an empty
+     *         list, or the next save would drop every saved account
+     */
+    private Set<String> savedIds() throws IOException {
         Set<String> ids = new TreeSet<>();
-        try {
-            String json = storageManager.subSessions();
-            if (!json.isBlank()) {
+        String json = storageManager.subSessions();
+        if (!json.isBlank()) {
+            try {
                 ids.addAll(List.of(Constants.GSON.fromJson(json, String[].class)));
+            } catch (JsonParseException | NullPointerException e) {
+                throw new IOException("sub_sessions.json is not a list of account IDs", e);
             }
-        } catch (JsonParseException | IOException e) {
-            logger.failure("Failed to load the account list", e);
         }
         return ids;
     }
@@ -249,17 +285,13 @@ public class AccountManager {
      * @param update The change to make, which returns true if it changed the list
      * @return True if the list changed
      */
-    private synchronized boolean updateSavedIds(Predicate<Set<String>> update) {
+    private synchronized boolean updateSavedIds(Predicate<Set<String>> update) throws IOException {
         Set<String> ids = savedIds();
         if (!update.test(ids)) {
             return false;
         }
 
-        try {
-            storageManager.subSessions(Constants.GSON.toJson(ids));
-        } catch (JsonParseException | IOException e) {
-            logger.failure("Failed to save the account list", e);
-        }
+        storageManager.subSessions(Constants.GSON.toJson(ids));
         return true;
     }
 }

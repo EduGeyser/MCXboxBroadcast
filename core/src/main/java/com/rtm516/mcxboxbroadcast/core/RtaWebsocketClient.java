@@ -6,6 +6,7 @@ import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.handshake.ServerHandshake;
 
 import java.io.IOException;
+import java.net.Socket;
 import java.util.Map;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CompletableFuture;
@@ -55,7 +56,18 @@ public class RtaWebsocketClient extends WebSocketClient {
      */
     public void shutdown() {
         shutdown = true;
+
+        boolean connecting = !isOpen();
         close();
+
+        // A handshake that stalls never reaches onOpen, so end it at the socket
+        Socket socket = getSocket();
+        if (connecting && socket != null) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     /**

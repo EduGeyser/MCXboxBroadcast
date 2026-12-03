@@ -58,34 +58,37 @@ public class AuthManager {
     public synchronized boolean signIn() throws IOException {
         HttpClient httpClient = MinecraftAuth.createHttpClient();
 
-        try {
-            BedrockAuthManager manager = loadSavedSignIn(httpClient);
-
-            if (manager != null) {
-                try {
-                    refreshTokens(manager);
-                } catch (IOException e) {
-                    if (!isExpiredGrant(e)) {
-                        throw e;
-                    }
-
-                    logger.warn("The saved sign-in is no longer valid, a new sign-in is needed");
-                    manager = null;
+        // A saved sign-in that can't be read or refreshed right now is not gone, so those
+        // failures go to the caller, which tries again later
+        BedrockAuthManager saved = loadSavedSignIn(httpClient);
+        if (saved != null) {
+            try {
+                refreshTokens(saved);
+                use(saved);
+                return true;
+            } catch (IOException e) {
+                if (Logger.isInterrupt(e)) {
+                    logger.info("Sign-in cancelled");
+                    return false;
                 }
-            }
+                if (!isExpiredGrant(e)) {
+                    throw e;
+                }
 
-            if (manager == null) {
-                manager = signInWithCode(httpClient);
+                logger.warn("The saved sign-in is no longer valid, a new sign-in is needed");
             }
+        }
 
-            use(manager);
+        // From here on a failure ends the attempt. Trying again on its own would ask for a new
+        // code every time
+        try {
+            use(signInWithCode(httpClient));
             return true;
         } catch (InterruptedException e) {
             // The account was stopped or removed while it waited for the code
             Thread.currentThread().interrupt();
             logger.info("Sign-in cancelled");
         } catch (TimeoutException e) {
-            lastAbandonedSignIn = Instant.now();
             logger.error("The sign-in code expired before anyone used it");
         } catch (IOException e) {
             if (Logger.isInterrupt(e)) {
@@ -94,19 +97,25 @@ public class AuthManager {
             } else if (isExpiredGrant(e)) {
                 logger.error("Xbox rejected the new sign-in as well. Sign in with username and password, not a passwordless method");
             } else {
-                throw e;
+                logger.failure("Failed to sign in with a code", e);
             }
         }
+
+        lastAbandonedSignIn = Instant.now();
         return false;
     }
 
-    private BedrockAuthManager loadSavedSignIn(HttpClient httpClient) {
-        try {
-            String cacheData = storageManager.cache();
-            if (cacheData.isBlank()) {
-                return null;
-            }
+    /**
+     * @return The saved sign-in, or null if there is none or it can't be used
+     * @throws IOException If the file could not be read
+     */
+    private BedrockAuthManager loadSavedSignIn(HttpClient httpClient) throws IOException {
+        String cacheData = storageManager.cache();
+        if (cacheData.isBlank()) {
+            return null;
+        }
 
+        try {
             JsonObject json = JsonParser.parseString(cacheData).getAsJsonObject();
 
             // v4

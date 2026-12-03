@@ -93,12 +93,29 @@ public class FileStorageManager implements StorageManager {
 
     @Override
     public StorageManager subSession(String id) {
-        return new FileStorageManager(Paths.get(cacheFolder, id).toString(), screenshotPath);
+        return new FileStorageManager(subSessionFolder(id).toString(), screenshotPath);
     }
 
     @Override
     public boolean hasSubSession(String id) {
-        return Files.exists(Paths.get(cacheFolder, id));
+        try {
+            return Files.exists(subSessionFolder(id));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * @return The folder of a sub-session, which is always directly inside this folder
+     * @throws IllegalArgumentException If the ID would resolve to any other place
+     */
+    private Path subSessionFolder(String id) {
+        Path root = Paths.get(cacheFolder).toAbsolutePath().normalize();
+        Path folder = root.resolve(id).normalize();
+        if (!root.equals(folder.getParent())) {
+            throw new IllegalArgumentException("'" + id + "' can't be used as an account ID");
+        }
+        return folder;
     }
 
     @Override
@@ -130,52 +147,63 @@ public class FileStorageManager implements StorageManager {
     }
 
     public class SqlitePlayerHistoryStorage implements PlayerHistoryStorage {
+        private final Path dbFile;
         private Connection connection;
-        private boolean firstRun = false;
+        private boolean closed;
 
         public SqlitePlayerHistoryStorage(Path dbFile) {
-            try {
+            this.dbFile = dbFile;
+        }
+
+        /**
+         * Open the database on first use. A database that can't be opened then only fails the
+         * history requests of its own account, instead of keeping the storage from being created.
+         */
+        private synchronized Connection connection() throws Exception {
+            if (closed) {
+                throw new IOException("The player history is closed");
+            }
+
+            if (connection == null) {
                 Class.forName("org.sqlite.JDBC");
 
-                if (!Files.exists(dbFile)) {
-                    firstRun = true;
-                }
-
-                connection = DriverManager.getConnection("jdbc:sqlite:" + dbFile);
-
-                try (Statement createPlayersTable = connection.createStatement()) {
+                Connection opened = DriverManager.getConnection("jdbc:sqlite:" + dbFile);
+                try (Statement createPlayersTable = opened.createStatement()) {
                     createPlayersTable.executeUpdate("CREATE TABLE IF NOT EXISTS players (xuid VARCHAR(32), lastSeen INTEGER, PRIMARY KEY(xuid));");
+                } catch (Exception e) {
+                    opened.close();
+                    throw e;
                 }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to setup player history database", e);
+                connection = opened;
             }
+
+            return connection;
         }
 
         @Override
-        public boolean isFirstRun() {
-            return firstRun;
-        }
-
-        @Override
-        public void close() {
-            try {
-                connection.close();
-            } catch (Exception ignored) {
+        public synchronized void close() {
+            closed = true;
+            if (connection != null) {
+                try {
+                    connection.close();
+                } catch (Exception ignored) {
+                }
+                connection = null;
             }
         }
 
         @Override
         public void lastSeen(String xuid, Instant lastSeen) throws IOException {
-            try (Statement statement = connection.createStatement()) {
+            try (Statement statement = connection().createStatement()) {
                 statement.executeUpdate("INSERT OR REPLACE INTO players (xuid, lastSeen) VALUES ('" + xuid + "', " + lastSeen.getEpochSecond() + ");");
             } catch (Exception e) {
-                throw new IOException("Failed to update player history for xuid: " + xuid, e);
+                throw new IOException("Failed to update the player history of " + xuid + ": " + e.getMessage(), e);
             }
         }
 
         @Override
         public Instant lastSeen(String xuid) throws IOException {
-            try (Statement statement = connection.createStatement()) {
+            try (Statement statement = connection().createStatement()) {
                 var resultSet = statement.executeQuery("SELECT lastSeen FROM players WHERE xuid = '" + xuid + "';");
                 if (resultSet.next()) {
                     long lastSeenEpoch = resultSet.getLong("lastSeen");
@@ -184,22 +212,22 @@ public class FileStorageManager implements StorageManager {
                     return null;
                 }
             } catch (Exception e) {
-                throw new IOException("Failed to retrieve player history for xuid: " + xuid, e);
+                throw new IOException("Failed to read the player history of " + xuid + ": " + e.getMessage(), e);
             }
         }
 
         @Override
         public void clear(String xuid) throws IOException {
-            try (Statement statement = connection.createStatement()) {
+            try (Statement statement = connection().createStatement()) {
                 statement.executeUpdate("DELETE FROM players WHERE xuid = '" + xuid + "';");
             } catch (Exception e) {
-                throw new IOException("Failed to remove player history for xuid: " + xuid, e);
+                throw new IOException("Failed to clear the player history of " + xuid + ": " + e.getMessage(), e);
             }
         }
 
         @Override
         public Map<String, Instant> all() throws IOException {
-            try (Statement statement = connection.createStatement()) {
+            try (Statement statement = connection().createStatement()) {
                 var resultSet = statement.executeQuery("SELECT xuid, lastSeen FROM players;");
                 Map<String, Instant> playerHistory = new HashMap<>();
                 while (resultSet.next()) {
@@ -209,7 +237,7 @@ public class FileStorageManager implements StorageManager {
                 }
                 return playerHistory;
             } catch (Exception e) {
-                throw new IOException("Failed to retrieve all player history", e);
+                throw new IOException("Failed to read the player history: " + e.getMessage(), e);
             }
         }
     }

@@ -27,7 +27,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 
 public class FriendManager {
     private static final int MIN_RETRY_SECONDS = 30;
@@ -76,16 +75,17 @@ public class FriendManager {
                 .build();
 
             // Get the list of friends from the api
-            lastResponse = httpClient.send(xboxFriendsRequest, HttpResponse.BodyHandlers.ofString()).body();
+            HttpResponse<String> response = httpClient.send(xboxFriendsRequest, HttpResponse.BodyHandlers.ofString());
+            lastResponse = response.body();
 
-            // We sometimes get an empty response so don't try and parse it
-            if (!lastResponse.isEmpty()) {
-                PeopleResponse xboxFriendsResponse = Constants.GSON.fromJson(lastResponse, PeopleResponse.class);
-
-                if (xboxFriendsResponse.people != null) {
-                    people.addAll(xboxFriendsResponse.people);
-                }
+            // Xbox sometimes answers with an error or an empty body. Callers compare the list
+            // with the expiry history, so only a real list may count as one
+            PeopleResponse xboxFriendsResponse = response.statusCode() == 200 ? Constants.GSON.fromJson(lastResponse, PeopleResponse.class) : null;
+            if (xboxFriendsResponse == null || xboxFriendsResponse.people == null) {
+                throw new XboxFriendsException("Xbox answered the friend list request with status " + response.statusCode() + " and no list");
             }
+
+            people.addAll(xboxFriendsResponse.people);
         } catch (JsonParseException | IOException | InterruptedException e) {
             logger.debug("Friends request response: " + lastResponse);
             throw new XboxFriendsException(e.getMessage(), e);
@@ -151,60 +151,37 @@ public class FriendManager {
         // Accept any pending friend requests if enabled incase we got any while offline
         acceptPendingFriendRequests();
 
-        if (!config.expiry().enabled()) return;
-
-        StorageManager.PlayerHistoryStorage playerHistory = sessionManager.storageManager().playerHistory();
-        if (playerHistory.isFirstRun()) {
-            logger.info("Player history is being initialized for the first time, this may take a few seconds");
-            try {
-                for (PeopleResponse.Person friend : get()) {
-                    playerHistory.lastSeen(friend.xuid, Instant.now());
-                }
-            } catch (XboxFriendsException | IOException e) {
-                logger.failure("Failed to initialize the player history", e);
-            }
-        } else {
-            try {
-                // If the friend list can't be fetched, leave the history alone. An empty list
-                // would make every record look like it belongs to a player that is no friend
-                Set<String> friendXuids = friends().stream().map(person -> person.xuid).collect(Collectors.toUnmodifiableSet());
-                Set<String> historyXuids = playerHistory.all().keySet();
-
-                // Remove any players from history that are no longer friends
-                for (String xuid : historyXuids) {
-                    if (!friendXuids.contains(xuid)) {
-                        playerHistory.clear(xuid);
-                    }
-                }
-
-                // Add any friends that are missing from history
-                for (String xuid : friendXuids) {
-                    if (!historyXuids.contains(xuid)) {
-                        playerHistory.lastSeen(xuid, Instant.now());
-                    }
-                }
-            } catch (XboxFriendsException | IOException e) {
-                logger.failure("Failed to clean up the player history", e);
-            }
+        if (config.expiry().enabled()) {
+            sessionManager.scheduledThread().scheduleWithFixedDelay(this::expireFriends, 10, config.expiry().check(), TimeUnit.SECONDS);
         }
-
-        sessionManager.scheduledThread().scheduleWithFixedDelay(() -> expireFriends(playerHistory), 10, config.expiry().check(), TimeUnit.SECONDS);
     }
 
     /**
-     * Remove the friends that have not joined through this account for the configured time
+     * Bring the history in line with the friend list, then remove the friends that have not
+     * joined through this account for the configured time
      */
-    private void expireFriends(StorageManager.PlayerHistoryStorage playerHistory) {
+    private void expireFriends() {
         try {
-            // Without the friend list every record would look like it belongs to a player that
-            // is no friend, so a failed fetch skips this check
-            Map<String, String> xuidGamertagMap = new HashMap<>();
-            friends().forEach(person -> xuidGamertagMap.put(person.xuid, person.gamertag));
+            StorageManager.PlayerHistoryStorage playerHistory = sessionManager.storageManager().playerHistory();
 
-            Instant cutoff = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(config.expiry().days()));
+            // Fetch the list again each time, so friends that were added or removed outside
+            // the extension are seen. Without the list every record would look like it belongs
+            // to a player that is no friend, so a failed fetch skips this check
+            Map<String, String> xuidGamertagMap = new HashMap<>();
+            get().forEach(person -> xuidGamertagMap.put(person.xuid, person.gamertag));
+
+            Instant now = Instant.now();
+            Instant cutoff = now.minusSeconds(TimeUnit.DAYS.toSeconds(config.expiry().days()));
             Map<String, Instant> history = playerHistory.all();
             int expired = 0;
             int strangers = 0;
+
+            // Start the expiry period of friends without a record, such as all of them on the first run
+            for (String xuid : xuidGamertagMap.keySet()) {
+                if (!history.containsKey(xuid)) {
+                    playerHistory.lastSeen(xuid, now);
+                }
+            }
 
             for (Map.Entry<String, Instant> entry : history.entrySet()) {
                 String xuid = entry.getKey();
@@ -488,15 +465,6 @@ public class FriendManager {
         if (response.statusCode() != 200 && response.statusCode() != 204) {
             throw new IOException(response.statusCode() + ": " + response.body());
         }
-    }
-
-    /**
-     * @return The cached friends, fetched first if no fetch has worked yet
-     * @throws XboxFriendsException If there is no cache and the fetch failed
-     */
-    private List<PeopleResponse.Person> friends() throws XboxFriendsException {
-        List<PeopleResponse.Person> cache = lastFriendCache;
-        return cache != null ? cache : get();
     }
 
     /**

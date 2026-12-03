@@ -80,6 +80,8 @@ public class SessionManager {
     private final List<RetiringSession> retiringSessions = new ArrayList<>();
 
     private volatile boolean stopped;
+    // Completed by the sign-in, or by stop() if that comes first
+    private final CompletableFuture<Boolean> signedIn = new CompletableFuture<>();
 
     /**
      * @param name The name of the account in the log and in thread names
@@ -118,8 +120,7 @@ public class SessionManager {
      *         the sign-in failed or was cancelled by {@link #stop()}
      */
     public CompletableFuture<Boolean> start() {
-        CompletableFuture<Boolean> signedIn = new CompletableFuture<>();
-        if (!schedule(() -> signIn(signedIn, FIRST_RETRY_SECONDS), 0)) {
+        if (!schedule(() -> signIn(FIRST_RETRY_SECONDS), 0)) {
             signedIn.complete(false);
         }
         return signedIn;
@@ -131,6 +132,9 @@ public class SessionManager {
     public void stop() {
         stopped = true;
         executor.shutdownNow();
+
+        // A sign-in that was waiting for its next attempt will not run anymore
+        signedIn.complete(false);
 
         RtaWebsocketClient websocket = rtaWebsocket;
         if (websocket != null) {
@@ -144,10 +148,9 @@ public class SessionManager {
      * Sign in, and keep trying while the reason for a failure can pass, such as Xbox being
      * unreachable while the server starts
      *
-     * @param signedIn Completed once the sign-in worked or failed for good
      * @param retrySeconds How long to wait before the next attempt if this one fails
      */
-    private void signIn(CompletableFuture<Boolean> signedIn, long retrySeconds) {
+    private void signIn(long retrySeconds) {
         boolean success = false;
         try {
             // On false the auth manager logged why
@@ -159,22 +162,16 @@ public class SessionManager {
             if (!stopped) {
                 logger.failure("Failed to sign in, retrying in " + retrySeconds + " seconds", e);
             }
-            if (!schedule(() -> signIn(signedIn, Math.min(retrySeconds * 2, MAX_RETRY_SECONDS)), retrySeconds)) {
-                signedIn.complete(false);
-            }
+            schedule(() -> signIn(Math.min(retrySeconds * 2, MAX_RETRY_SECONDS)), retrySeconds);
             return;
         } catch (RuntimeException e) {
             logger.error("Failed to sign in", e);
         }
 
-        if (success) {
-            logger.info("Signed in as " + getGamertag() + " (" + getXuid() + ") with " + friendCount() + " friends");
-            checkPrivacySettings();
-        }
-
         signedIn.complete(success);
 
         if (success) {
+            logger.info("Signed in as " + getGamertag() + " (" + getXuid() + ") with " + friendCount() + " friends");
             createFirstSession(FIRST_RETRY_SECONDS);
         }
     }
@@ -239,6 +236,7 @@ public class SessionManager {
             int interval = config.session().updateInterval();
             executor.scheduleWithFixedDelay(this::update, interval, interval, TimeUnit.SECONDS);
 
+            checkPrivacySettings();
             setShowcaseImage();
             updatePresence();
             friendManager.init();
@@ -401,6 +399,13 @@ public class SessionManager {
 
                 if (!reconnectIfNeeded()) {
                     CreateSessionResponse session = pushSession();
+
+                    // The websocket normally reports a new member at once. If that event or
+                    // its handling was lost, this gives the waiting player their nonce
+                    if (syncNonces(session, nonces)) {
+                        session = pushSession();
+                    }
+
                     if (!activityPublished) {
                         publishActivity();
                     }
@@ -461,11 +466,12 @@ public class SessionManager {
      * for as long as they play, so it can't be emptied. Callers hold the session lock.
      *
      * @param session The session as Xbox has it
+     * @return True if the account moved to a new session
      */
-    private void replaceSessionIfFull(CreateSessionResponse session) throws SessionUpdateException {
+    private boolean replaceSessionIfFull(CreateSessionResponse session) throws SessionUpdateException {
         int members = session.members().size();
         if (members < Constants.SESSION_REPLACE_MEMBER_COUNT) {
-            return;
+            return false;
         }
 
         String oldSessionId = sessionInfo.getSessionId();
@@ -494,6 +500,7 @@ public class SessionManager {
         logger.info("Moved to a new session because the old one had " + members + "/30 members. Players in the old session keep playing");
 
         publishActivity();
+        return true;
     }
 
     /**
@@ -593,8 +600,11 @@ public class SessionManager {
 
                 // The joining player has their nonce at this point
                 try {
-                    replaceSessionIfFull(updated);
-                    retireSessions();
+                    // Close the old session right after a replacement. Later attempts are
+                    // left to the periodic update, or a burst of joins would use them all up
+                    if (replaceSessionIfFull(updated)) {
+                        retireSessions();
+                    }
                 } catch (SessionUpdateException e) {
                     logger.failure("Failed to move to a new session, retrying on the next update", e);
                 }
@@ -661,7 +671,7 @@ public class SessionManager {
             playerHistory.lastSeen(xuid, now);
             logger.debug("Recorded a join through the Xbox session for XUID " + xuid + " at " + now + " (previous record: " + (previous == null ? "none" : previous) + ")");
         } catch (IOException e) {
-            logger.failure("Failed to record the join of XUID " + xuid, e);
+            logger.failure("Failed to record that " + xuid + " joined", e);
         }
     }
 
@@ -832,7 +842,7 @@ public class SessionManager {
                     logger.warn("Change it to 'Everyone' or 'Friends' at https://www.xbox.com/user/settings/privacy-and-safety");
                 }
             }
-        } catch (JsonParseException | IOException | InterruptedException e) {
+        } catch (IOException | InterruptedException | RuntimeException e) {
             logger.debug("Unable to check privacy settings: " + e.getMessage());
         }
     }
