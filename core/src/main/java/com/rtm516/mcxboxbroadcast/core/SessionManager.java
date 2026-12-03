@@ -69,7 +69,8 @@ public class SessionManager {
     // change the session
     private final Object sessionLock = new Object();
     private final Map<String, String> nonces = new ConcurrentHashMap<>();
-    private RtaWebsocketClient rtaWebsocket;
+    // Volatile so stop() can close it without waiting for the lock
+    private volatile RtaWebsocketClient rtaWebsocket;
     private ExpandedSessionInfo sessionInfo;
     private String lastSessionResponse;
     // Replaced sessions that still have to be closed and left
@@ -143,10 +144,9 @@ public class SessionManager {
         stopped = true;
         executor.shutdownNow();
 
-        synchronized (sessionLock) {
-            if (rtaWebsocket != null) {
-                rtaWebsocket.close();
-            }
+        RtaWebsocketClient websocket = rtaWebsocket;
+        if (websocket != null) {
+            websocket.close();
         }
 
         storageManager.close();
@@ -154,7 +154,7 @@ public class SessionManager {
 
     private boolean signIn() {
         try {
-            if (authManager.getManager() == null) {
+            if (!authManager.signIn()) {
                 // The auth manager logged why
                 return false;
             }
@@ -198,6 +198,10 @@ public class SessionManager {
                 createSession();
             }
         } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
+            if (stopped) {
+                return;
+            }
+
             logger.failure("Failed to create the Xbox session, retrying in " + retrySeconds + " seconds", e);
             schedule(() -> createFirstSession(Math.min(retrySeconds * 2, MAX_RETRY_SECONDS)), retrySeconds);
             return;
@@ -217,12 +221,18 @@ public class SessionManager {
             }
         });
 
-        setShowcaseImage();
-        updatePresence();
-        friendManager.init(config.friendSync());
+        try {
+            int interval = config.session().updateInterval();
+            executor.scheduleWithFixedDelay(this::update, interval, interval, TimeUnit.SECONDS);
 
-        int interval = config.session().updateInterval();
-        executor.scheduleWithFixedDelay(this::update, interval, interval, TimeUnit.SECONDS);
+            setShowcaseImage();
+            updatePresence();
+            friendManager.init(config.friendSync());
+        } catch (RejectedExecutionException e) {
+            // The account was stopped
+        } catch (RuntimeException e) {
+            logger.error("Failed to finish starting the account", e);
+        }
     }
 
     /**
@@ -234,8 +244,18 @@ public class SessionManager {
         if (rtaWebsocket != null) {
             rtaWebsocket.close();
         }
-        rtaWebsocket = new RtaWebsocketClient(this);
+        try {
+            rtaWebsocket = new RtaWebsocketClient(this);
+        } catch (IOException e) {
+            throw new SessionCreationException(e.getMessage(), e);
+        }
         rtaWebsocket.connect();
+
+        // stop() may have run before the new websocket was in place
+        if (stopped) {
+            rtaWebsocket.close();
+            throw new SessionCreationException("The account was stopped");
+        }
 
         try {
             sessionInfo.setConnectionId(rtaWebsocket.getConnectionIdFuture().get(Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds(), TimeUnit.SECONDS));
@@ -244,7 +264,13 @@ public class SessionManager {
             // timeout. Close it, otherwise the next connection check sees an open
             // socket without a registered connection as healthy and never retries.
             rtaWebsocket.close();
-            throw new SessionCreationException("Xbox did not give the websocket a connection ID (" + e.getClass().getSimpleName() + ")", e);
+
+            String reason = switch (e) {
+                case TimeoutException _ -> "Xbox did not answer on the websocket within " + Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds() + " seconds";
+                case ExecutionException _ -> "The websocket to Xbox closed before it was ready";
+                default -> "Interrupted while connecting the websocket to Xbox";
+            };
+            throw new SessionCreationException(reason, e);
         }
 
         publishSession();
@@ -267,16 +293,16 @@ public class SessionManager {
             )
         );
 
-        HttpRequest createHandleRequest = HttpRequest.newBuilder()
-            .uri(Constants.CREATE_HANDLE)
-            .header("Content-Type", "application/json")
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "107")
-            .POST(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(createHandleContent)))
-            .build();
-
         HttpResponse<String> createHandleResponse;
         try {
+            HttpRequest createHandleRequest = HttpRequest.newBuilder()
+                .uri(Constants.CREATE_HANDLE)
+                .header("Content-Type", "application/json")
+                .header("Authorization", xboxToken())
+                .header("x-xbl-contract-version", "107")
+                .POST(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(createHandleContent)))
+                .build();
+
             createHandleResponse = httpClient.send(createHandleRequest, HttpResponse.BodyHandlers.ofString());
         } catch (IOException | InterruptedException e) {
             throw new SessionCreationException("Failed to create the activity handle: " + e.getMessage(), e);
@@ -322,16 +348,16 @@ public class SessionManager {
      * @return The response body
      */
     private String putSession(String sessionId, String body) throws SessionUpdateException {
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.CREATE_SESSION.formatted(sessionId)))
-            .header("Content-Type", "application/json")
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "107")
-            .PUT(HttpRequest.BodyPublishers.ofString(body))
-            .build();
-
         HttpResponse<String> response;
         try {
+            HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(Constants.CREATE_SESSION.formatted(sessionId)))
+                .header("Content-Type", "application/json")
+                .header("Authorization", xboxToken())
+                .header("x-xbl-contract-version", "107")
+                .PUT(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+
             response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
         } catch (IOException | InterruptedException e) {
             throw new SessionUpdateException(e.getMessage(), e);
@@ -362,7 +388,9 @@ public class SessionManager {
                 retireSessions();
             }
         } catch (SessionUpdateException e) {
-            logger.failure("Failed to update the session, retrying on the next update", e);
+            if (!stopped) {
+                logger.failure("Failed to update the session, retrying on the next update", e);
+            }
         } catch (RuntimeException e) {
             // An exception that escapes would end the periodic updates for good
             logger.error("Failed to update the session", e);
@@ -498,16 +526,16 @@ public class SessionManager {
                 return;
             }
 
-            HttpRequest getSessionRequest = HttpRequest.newBuilder()
-                .uri(URI.create(Constants.CREATE_SESSION.formatted(sessionInfo.getSessionId())))
-                .header("Content-Type", "application/json")
-                .header("Authorization", getTokenHeader())
-                .header("x-xbl-contract-version", "107")
-                .GET()
-                .build();
-
             CreateSessionResponse session;
             try {
+                HttpRequest getSessionRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(Constants.CREATE_SESSION.formatted(sessionInfo.getSessionId())))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", xboxToken())
+                    .header("x-xbl-contract-version", "107")
+                    .GET()
+                    .build();
+
                 session = parseSession(httpClient.send(getSessionRequest, HttpResponse.BodyHandlers.ofString()).body());
             } catch (IOException | InterruptedException e) {
                 throw new SessionUpdateException(e.getMessage(), e);
@@ -604,16 +632,16 @@ public class SessionManager {
             return;
         }
 
-        HttpRequest updatePresenceRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.USER_PRESENCE.formatted(getXuid())))
-            .header("Content-Type", "application/json")
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "3")
-            .POST(HttpRequest.BodyPublishers.ofString("{\"state\": \"active\"}"))
-            .build();
-
         int heartbeatAfter = 300;
         try {
+            HttpRequest updatePresenceRequest = HttpRequest.newBuilder()
+                .uri(URI.create(Constants.USER_PRESENCE.formatted(getXuid())))
+                .header("Content-Type", "application/json")
+                .header("Authorization", xboxToken())
+                .header("x-xbl-contract-version", "3")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"state\": \"active\"}"))
+                .build();
+
             HttpResponse<Void> updatePresenceResponse = httpClient.send(updatePresenceRequest, HttpResponse.BodyHandlers.discarding());
 
             if (updatePresenceResponse.statusCode() != 200) {
@@ -628,6 +656,9 @@ public class SessionManager {
             }
         } catch (IOException | InterruptedException e) {
             logger.failure("Failed to update the presence, retrying in " + heartbeatAfter + " seconds", e);
+        } catch (RuntimeException e) {
+            // An exception that escapes would end the presence updates for good
+            logger.error("Failed to update the presence", e);
         }
 
         logger.debug("Scheduling presence update in " + heartbeatAfter + " seconds");
@@ -664,7 +695,7 @@ public class SessionManager {
             HttpRequest getSessionRequest = HttpRequest.newBuilder()
                 .uri(URI.create(Constants.CREATE_SESSION.formatted(sessionId)))
                 .header("Content-Type", "application/json")
-                .header("Authorization", getTokenHeader())
+                .header("Authorization", xboxToken())
                 .header("x-xbl-contract-version", "107")
                 .GET()
                 .build();
@@ -681,14 +712,14 @@ public class SessionManager {
      * @return The current social summary
      */
     public SocialSummaryResponse socialSummary() {
-        HttpRequest socialSummaryRequest = HttpRequest.newBuilder()
-            .uri(Constants.SOCIAL_SUMMARY)
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "3")
-            .GET()
-            .build();
-
         try {
+            HttpRequest socialSummaryRequest = HttpRequest.newBuilder()
+                .uri(Constants.SOCIAL_SUMMARY)
+                .header("Authorization", xboxToken())
+                .header("x-xbl-contract-version", "3")
+                .GET()
+                .build();
+
             SocialSummaryResponse summary = Constants.GSON.fromJson(httpClient.send(socialSummaryRequest, HttpResponse.BodyHandlers.ofString()).body(), SocialSummaryResponse.class);
             if (summary != null) {
                 return summary;
@@ -704,14 +735,14 @@ public class SessionManager {
      * Warn if the account's online status is hidden, as that hides the session from friends
      */
     private void checkPrivacySettings() {
-        HttpRequest privacySettingsRequest = HttpRequest.newBuilder()
-            .uri(Constants.PRIVACY_SETTINGS)
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "2")
-            .GET()
-            .build();
-
         try {
+            HttpRequest privacySettingsRequest = HttpRequest.newBuilder()
+                .uri(Constants.PRIVACY_SETTINGS)
+                .header("Authorization", xboxToken())
+                .header("x-xbl-contract-version", "2")
+                .GET()
+                .build();
+
             HttpResponse<String> response = httpClient.send(privacySettingsRequest, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 logger.debug("Unable to check privacy settings, got status " + response.statusCode() + ": " + response.body());
@@ -743,31 +774,19 @@ public class SessionManager {
     }
 
     /**
-     * Use the data in the cache to get the Xbox authentication header
-     *
-     * @return The formatted XBL3.0 authentication header, or an empty string if there is none
+     * @return The Xbox authorization header (XBL3.0) for requests of this account
+     * @throws IOException If the account has no valid sign-in
      */
-    public String getTokenHeader() {
-        try {
-            return authManager.getManager().getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
-        } catch (IOException | RuntimeException e) {
-            logger.failure("Failed to get the Xbox token", e);
-            return "";
-        }
+    public String xboxToken() throws IOException {
+        return authManager.getManager().getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
     }
 
     /**
-     * Get the current MC token for the session
-     *
-     * @return The current MC token, or null if there is none
+     * @return The Minecraft authorization header (MCToken) for requests of this account
+     * @throws IOException If the account has no valid sign-in
      */
-    public String getMCTokenHeader() {
-        try {
-            return authManager.getManager().getMinecraftSession().getUpToDate().getAuthorizationHeader();
-        } catch (IOException | RuntimeException e) {
-            logger.failure("Failed to get the Minecraft token", e);
-            return null;
-        }
+    public String minecraftToken() throws IOException {
+        return authManager.getManager().getMinecraftSession().getUpToDate().getAuthorizationHeader();
     }
 
     /**

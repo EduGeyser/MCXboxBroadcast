@@ -32,7 +32,7 @@ public class GalleryManager {
     public boolean setShowcase(File imageFile) {
         GalleryImage[] existingImages = getImages();
         if (existingImages == null) {
-            logger.error("Unable to set showcase image, you are likely being rate limited");
+            // getImages logged why
             return false;
         }
 
@@ -57,7 +57,7 @@ public class GalleryManager {
 
                 }
             } catch (IOException e) {
-                logger.error("Failed to read new showcase image file", e);
+                logger.failure("Failed to read the showcase image " + imageFile, e);
                 return false;
             }
         }
@@ -84,7 +84,7 @@ public class GalleryManager {
         try {
             HttpRequest uploadImageRequest = HttpRequest.newBuilder()
                 .uri(URI.create(Constants.GALLERY))
-                .header("Authorization", sessionManager.getMCTokenHeader())
+                .header("Authorization", sessionManager.minecraftToken())
                 .header("content-type", "application/octet-stream")
                 .header("x-ms-showcased-featured", String.valueOf(isFeatured))
                 .header("x-ms-showcased-timetaken", Instant.ofEpochMilli(imageFile.lastModified()).toString())
@@ -93,7 +93,7 @@ public class GalleryManager {
 
             HttpResponse<String> response = httpClient.send(uploadImageRequest, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 202) {
-                logger.error("Failed to upload and set featured gallery image: " + response.body());
+                logger.warn("Failed to upload the showcase image: (" + response.statusCode() + ") " + response.body());
                 return null;
             }
 
@@ -101,55 +101,57 @@ public class GalleryManager {
 
             return image.id();
         } catch (JsonParseException | InterruptedException | IOException e) {
-            logger.error("Failed to upload and set featured gallery image", e);
+            logger.failure("Failed to upload the showcase image", e);
         }
 
         return null;
     }
 
     private void deleteImage(String imageId) {
-        HttpRequest deleteImageRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.GALLERY + "/" + imageId))
-            .header("Authorization", sessionManager.getMCTokenHeader())
-            .DELETE()
-            .build();
-
         try {
+            HttpRequest deleteImageRequest = HttpRequest.newBuilder()
+                .uri(URI.create(Constants.GALLERY + "/" + imageId))
+                .header("Authorization", sessionManager.minecraftToken())
+                .DELETE()
+                .build();
+
             httpClient.send(deleteImageRequest, HttpResponse.BodyHandlers.ofString());
-        } catch (JsonParseException | InterruptedException | IOException e) {
-            logger.error("Failed to delete gallery image", e);
+        } catch (InterruptedException | IOException e) {
+            logger.failure("Failed to delete an old showcase image", e);
         }
     }
 
     private GalleryImage[] getImages() {
-        HttpRequest getImagesRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.GALLERY + "/xuid/" + sessionManager.getXuid()))
-            .header("Authorization", sessionManager.getMCTokenHeader())
-            .GET()
-            .build();
-
         try {
+            HttpRequest getImagesRequest = HttpRequest.newBuilder()
+                .uri(URI.create(Constants.GALLERY + "/xuid/" + sessionManager.getXuid()))
+                .header("Authorization", sessionManager.minecraftToken())
+                .GET()
+                .build();
+
             HttpResponse<String> response = httpClient.send(getImagesRequest, HttpResponse.BodyHandlers.ofString());
-            GalleryResponse.Result result = Constants.GSON.fromJson(response.body(), GalleryResponse.class).result();
-            if (result == null) {
-                throw new RuntimeException("Gallery response result is null");
+            GalleryResponse gallery = Constants.GSON.fromJson(response.body(), GalleryResponse.class);
+            if (gallery == null || gallery.result() == null) {
+                // The gallery answers like this when it limits the requests of an account
+                logger.warn("Unable to set the showcase image, the gallery gave no answer (" + response.statusCode() + "). The account is likely rate limited");
+                return null;
             }
-            return result.showcasedImages();
-        } catch (InterruptedException | IOException | RuntimeException e) {
-            logger.error("Failed to get gallery images", e);
+            return gallery.result().showcasedImages();
+        } catch (JsonParseException | InterruptedException | IOException e) {
+            logger.failure("Unable to set the showcase image, failed to get the current images", e);
         }
 
         return null;
     }
 
     private BufferedImage getImage(GalleryImage image) {
-        HttpRequest getImageRequest = HttpRequest.newBuilder()
-            .uri(URI.create(image.url()))
-            .header("Authorization", sessionManager.getMCTokenHeader())
-            .GET()
-            .build();
-
         try {
+            HttpRequest getImageRequest = HttpRequest.newBuilder()
+                .uri(URI.create(image.url()))
+                .header("Authorization", sessionManager.minecraftToken())
+                .GET()
+                .build();
+
             HttpResponse<byte[]> response = httpClient.send(getImageRequest, HttpResponse.BodyHandlers.ofByteArray());
             return ImageIO.read(new ByteArrayInputStream(response.body()));
         } catch (InterruptedException | IOException ignored) {

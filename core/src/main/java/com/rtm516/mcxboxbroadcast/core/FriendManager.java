@@ -5,7 +5,6 @@ import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
 import com.rtm516.mcxboxbroadcast.core.exceptions.XboxFriendsException;
 import com.rtm516.mcxboxbroadcast.core.models.friend.FriendAddResponse;
 import com.rtm516.mcxboxbroadcast.core.models.friend.FriendModifyResponse;
-import com.rtm516.mcxboxbroadcast.core.models.friend.FriendStatusResponse;
 import com.rtm516.mcxboxbroadcast.core.models.friend.PeopleResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleRequest;
 import com.rtm516.mcxboxbroadcast.core.models.session.SessionRef;
@@ -18,7 +17,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -26,7 +24,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -39,7 +39,8 @@ public class FriendManager {
     private final Map<String, String> toAdd;
     private final Map<String, String> toRemove;
 
-    private List<PeopleResponse.Person> lastFriendCache;
+    // Read and changed from the account's threads and its websocket thread
+    private volatile List<PeopleResponse.Person> lastFriendCache;
     private Future<?> internalScheduledFuture;
     private boolean initialInvite;
     private boolean autoFriend = true;
@@ -60,20 +61,19 @@ public class FriendManager {
      * @throws XboxFriendsException If there was an error getting friends from Xbox Live
      */
     public List<PeopleResponse.Person> get() throws XboxFriendsException {
-        List<PeopleResponse.Person> people = new ArrayList<>();
-
-        // Create the request for getting our friends
-        HttpRequest xboxFriendsRequest = HttpRequest.newBuilder()
-            .uri(Constants.FRIENDS)
-            .header("Authorization", sessionManager.getTokenHeader())
-            .header("x-xbl-contract-version", "7")
-            .header("accept-language", "en-GB")
-            .timeout(Duration.ofSeconds(15)) // Give a much longer than normal timeout in case the friends list is large and takes a while to return
-            .GET()
-            .build();
+        List<PeopleResponse.Person> people = new CopyOnWriteArrayList<>();
 
         String lastResponse = "";
         try {
+            HttpRequest xboxFriendsRequest = HttpRequest.newBuilder()
+                .uri(Constants.FRIENDS)
+                .header("Authorization", sessionManager.xboxToken())
+                .header("x-xbl-contract-version", "7")
+                .header("accept-language", "en-GB")
+                .timeout(Duration.ofSeconds(15)) // Give a much longer than normal timeout in case the friends list is large and takes a while to return
+                .GET()
+                .build();
+
             // Get the list of friends from the api
             lastResponse = httpClient.send(xboxFriendsRequest, HttpResponse.BodyHandlers.ofString()).body();
 
@@ -87,7 +87,7 @@ public class FriendManager {
             }
         } catch (JsonParseException | IOException | InterruptedException e) {
             logger.debug("Friends request response: " + lastResponse);
-            throw new XboxFriendsException(e.getMessage());
+            throw new XboxFriendsException(e.getMessage(), e);
         }
 
         lastFriendCache = people;
@@ -109,46 +109,6 @@ public class FriendManager {
 
         // Process the add/remove requests
         callInternalProcess();
-    }
-
-    /**
-     * Add a friend from xbox live if they aren't already a friend
-     *
-     * @param xuid The XUID of the friend to add
-     * @param gamertag The gamertag of the friend to add
-     * @return True if the friend was added, false if they are already a friend
-     */
-    public boolean addIfRequired(String xuid, String gamertag) {
-        // Check if they are already in the list to be added
-        if (toAdd.containsKey(xuid)) {
-            return false;
-        }
-
-        // Check if we are already friends
-        HttpRequest xboxFriendStatus = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.PEOPLE.formatted(xuid)))
-            .header("Authorization", sessionManager.getTokenHeader())
-            .header("x-xbl-contract-version", "3")
-            .GET()
-            .build();
-
-        try {
-            HttpResponse<String> response = httpClient.send(xboxFriendStatus, HttpResponse.BodyHandlers.ofString());
-
-            if (response.statusCode() == 200) {
-                FriendStatusResponse statusResponse = Constants.GSON.fromJson(response.body(), FriendStatusResponse.class);
-
-                if (statusResponse.isFriend()) {
-                    return false;
-                }
-            }
-        } catch (JsonParseException | InterruptedException | IOException e) {
-            // Debug log it failed and assume we aren't friends
-            logger.debug("Failed to check if " + gamertag + " (" + xuid + ") is a friend: " + e.getMessage());
-        }
-
-        add(xuid, gamertag);
-        return true;
     }
 
     /**
@@ -196,8 +156,8 @@ public class FriendManager {
                 for (PeopleResponse.Person friend : get()) {
                     playerHistory.lastSeen(friend.xuid, Instant.now());
                 }
-            } catch (Exception e) {
-                logger.error("Failed to initialize player history", e);
+            } catch (XboxFriendsException | IOException e) {
+                logger.failure("Failed to initialize the player history", e);
             }
         } else {
             try {
@@ -217,54 +177,54 @@ public class FriendManager {
                         playerHistory.lastSeen(xuid, Instant.now());
                     }
                 }
-            } catch (Exception e) {
-                logger.error("Failed to clean up player history", e);
+            } catch (IOException e) {
+                logger.failure("Failed to clean up the player history", e);
             }
         }
 
-        sessionManager.scheduledThread().scheduleWithFixedDelay(() -> {
-            try {
-                Map<String, String> xuidGamertagMap = new HashMap<>();
-                lastFriendCache().forEach(person -> xuidGamertagMap.put(person.xuid, person.gamertag));
+        sessionManager.scheduledThread().scheduleWithFixedDelay(() -> expireFriends(friendSyncConfig, playerHistory), 10, friendSyncConfig.expiry().check(), TimeUnit.SECONDS);
+    }
 
-                Instant cutoff = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(friendSyncConfig.expiry().days()));
-                Map<String, Instant> history = playerHistory.all();
-                int expired = 0;
-                int strangers = 0;
+    /**
+     * Remove the friends that have not joined through this account for the configured time
+     */
+    private void expireFriends(CoreConfig.FriendSyncConfig friendSyncConfig, StorageManager.PlayerHistoryStorage playerHistory) {
+        try {
+            Map<String, String> xuidGamertagMap = new HashMap<>();
+            lastFriendCache().forEach(person -> xuidGamertagMap.put(person.xuid, person.gamertag));
 
-                for (Map.Entry<String, Instant> entry : history.entrySet()) {
-                    String xuid = entry.getKey();
-                    Instant lastSeen = entry.getValue();
+            Instant cutoff = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(friendSyncConfig.expiry().days()));
+            Map<String, Instant> history = playerHistory.all();
+            int expired = 0;
+            int strangers = 0;
 
-                    if (!xuidGamertagMap.containsKey(xuid)) {
-                        // Friends of friends and invited players join the session without being
-                        // friends, so the history can hold players we never befriended
-                        strangers++;
-                        logger.debug(xuid + " is not a friend (last seen " + lastSeen + "), clearing their history");
-                        playerHistory.clear(xuid);
-                        continue;
-                    }
+            for (Map.Entry<String, Instant> entry : history.entrySet()) {
+                String xuid = entry.getKey();
+                Instant lastSeen = entry.getValue();
 
-                    if (lastSeen.isBefore(cutoff)) {
-                        expired++;
-                        try {
-                            logger.info("Removing " + xuidGamertagMap.get(xuid) + " (" + xuid + ") from friends, last seen " + lastSeen + " is before the cutoff " + cutoff);
-                            remove(xuid, null);
-                        } catch (Exception e) {
-                            if (e.getMessage().startsWith("429: ")) {
-                                logger.warn("Rate limited while trying to remove player " + xuid + " from friends for inactivity, will try again later");
-                                return;
-                            }
-                            logger.error("Failed to remove player " + xuid + " from friends for inactivity", e);
-                        }
-                    }
+                if (!xuidGamertagMap.containsKey(xuid)) {
+                    // Friends of friends and invited players join the session without being
+                    // friends, so the history can hold players we never befriended
+                    strangers++;
+                    logger.debug(xuid + " is not a friend (last seen " + lastSeen + "), clearing their history");
+                    playerHistory.clear(xuid);
+                    continue;
                 }
 
-                logger.debug("Checked " + history.size() + " tracked players against " + xuidGamertagMap.size() + " friends with cutoff " + cutoff + ": " + expired + " expired, " + strangers + " not friends");
-            } catch (IOException e) {
-                logger.error("Failed to clean up friends list", e);
+                if (lastSeen.isBefore(cutoff)) {
+                    expired++;
+                    logger.info("Removing " + xuidGamertagMap.get(xuid) + " (" + xuid + ") from friends, last seen " + lastSeen + " is before the cutoff " + cutoff);
+                    remove(xuid, xuidGamertagMap.get(xuid));
+                }
             }
-        }, 10, friendSyncConfig.expiry().check(), TimeUnit.SECONDS);
+
+            logger.debug("Checked " + history.size() + " tracked players against " + xuidGamertagMap.size() + " friends with cutoff " + cutoff + ": " + expired + " expired, " + strangers + " not friends");
+        } catch (IOException e) {
+            logger.failure("Failed to check for expired friends, retrying on the next check", e);
+        } catch (RuntimeException e) {
+            // An exception that escapes would end the periodic check for good
+            logger.error("Failed to check for expired friends", e);
+        }
     }
 
     /**
@@ -302,13 +262,17 @@ public class FriendManager {
     /**
      * Calls the internal process to handle adding/removing friends if it isn't already running
      */
-    private void callInternalProcess() {
+    private synchronized void callInternalProcess() {
         // If we are already running then don't run again
         if (internalScheduledFuture != null && !internalScheduledFuture.isDone()) {
             return;
         }
 
-        internalScheduledFuture = sessionManager.scheduledThread().submit(this::internalProcess);
+        try {
+            internalScheduledFuture = sessionManager.scheduledThread().submit(this::internalProcess);
+        } catch (RejectedExecutionException e) {
+            // The account was stopped
+        }
     }
 
     /**
@@ -323,151 +287,10 @@ public class FriendManager {
         Set<String> queuedBefore = new HashSet<>(toAdd.keySet());
         queuedBefore.addAll(toRemove.keySet());
 
-        // Initialize the cache if it is null
-        if (lastFriendCache == null) lastFriendCache = new ArrayList<>();
-
-        // If we have friends to add then add them
-        if (!toAdd.isEmpty()) {
-            // Create a copy of the list to iterate over, so we don't get a concurrent modification exception
-            Map<String, String> toProcess = new HashMap<>(toAdd);
-            for (Map.Entry<String, String> entry : toProcess.entrySet()) {
-                // Create the request for adding the friend
-                HttpRequest xboxFriendRequest = HttpRequest.newBuilder()
-                        .uri(URI.create(Constants.FRIEND.formatted(entry.getKey())))
-                        .header("Authorization", sessionManager.getTokenHeader())
-                        .PUT(HttpRequest.BodyPublishers.noBody())
-                        .build();
-
-                try {
-                    HttpResponse<String> response = httpClient.send(xboxFriendRequest, HttpResponse.BodyHandlers.ofString());
-                    if (response.statusCode() == 200) {
-                        // The request was successful so remove them from the list
-                        toAdd.remove(entry.getKey());
-
-                        FriendAddResponse addResponse = Constants.GSON.fromJson(response.body(), FriendAddResponse.class);
-                        if (addResponse.isFriend) {
-                            // Let the user know we added a friend
-                            logger.info("Added " + entry.getValue() + " (" + entry.getKey() + ") as a friend");
-                            sendInvite(entry.getKey());
-
-                            // Start their expiry period now. Without a record the expiry check
-                            // would not see them until the next restart
-                            try {
-                                sessionManager.storageManager().playerHistory().lastSeen(entry.getKey(), Instant.now());
-                            } catch (IOException e) {
-                                logger.failure("Failed to record when " + entry.getValue() + " (" + entry.getKey() + ") was added", e);
-                            }
-
-                            // Add the user to the cache
-                            if (lastFriendCache.stream().noneMatch(p -> p.xuid.equals(entry.getKey()))) {
-                                PeopleResponse.Person friend = new PeopleResponse.Person();
-                                friend.xuid = entry.getKey();
-                                friend.gamertag = entry.getValue();
-                                friend.isFriend = true;
-                                lastFriendCache.add(friend);
-                            }
-                        } else {
-                            // They hadn't sent us a request so we sent them one
-                            logger.info("Sent a friend request to " + entry.getValue() + " (" + entry.getKey() + ")");
-                        }
-                    } else if (response.statusCode() == 429) {
-                        // The friend wasn't added successfully so get the retry after header
-                        Optional<String> header = response.headers().firstValue("Retry-After");
-                        if (header.isPresent()) {
-                            retryAfter = Integer.parseInt(header.get());
-                        }
-
-                        // Log the error
-                        logger.debug("Failed to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend: (" + response.statusCode() + ") " + response.body());
-
-                        // Break out of the loop, so we don't try to add more friends
-                        break;
-                    } else {
-                        FriendModifyResponse modifyResponse = Constants.GSON.fromJson(response.body(), FriendModifyResponse.class);
-
-                        // 1011 - The requested friend operation was forbidden.
-                        // 1015 - An invalid request was attempted.
-                        // 1028 - The attempted People request was rejected because it would exceed the People list limit.
-                        // 1039 - Request could not be completed due to another request taking precedence.
-                        // 1049 - Target user privacy settings do not allow friend requests to be received.
-
-                        if (modifyResponse != null && modifyResponse.code() == 1028) {
-                            logger.error("Friend list full, unable to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend");
-
-                            // Nothing else can be added so clear the list
-                            toAdd.clear();
-                            break;
-                        } else if (modifyResponse != null && (modifyResponse.code() == 1011 || modifyResponse.code() == 1049)) {
-                            // The friend wasn't added successfully so remove them from the list
-                            // This seems to happen in some cases, I assume from the user blocking us or having account restrictions
-                            toAdd.remove(entry.getKey());
-
-                            // Decline their friend request so we don't keep trying to accept it
-                            try {
-                                declineFriendRequest(entry.getKey());
-                            } catch (Exception e) {
-                                logger.debug("Failed to decline friend request from " + entry.getValue() + " (" + entry.getKey() + "): " + e.getMessage());
-                            }
-
-                            logger.warn("Unable to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend due to restrictions on their account");
-                            sessionManager.notificationManager().sendFriendRestrictionNotification(entry.getValue(), entry.getKey());
-                        } else {
-                            logger.warn("Failed to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend: (" + response.statusCode() + ") " + response.body());
-                        }
-                    }
-                } catch (JsonParseException | IOException | InterruptedException e) {
-                    logger.error("Failed to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend: " + e.getMessage());
-                    break;
-                }
-            }
-        }
-
-        // If we have friends to remove then remove them
-        // Note: This can be run even if add hits the rate limit as it seems to be separate
-        if (!toRemove.isEmpty()) {
-            // Create a copy of the list to iterate over, so we don't get a concurrent modification exception
-            Map<String, String> toProcess = new HashMap<>(toRemove);
-            for (Map.Entry<String, String> entry : toProcess.entrySet()) {
-                // Create the request for removing the friend
-                HttpRequest xboxFriendRequest = HttpRequest.newBuilder()
-                        .uri(URI.create(Constants.FRIEND.formatted(entry.getKey())))
-                        .header("Authorization", sessionManager.getTokenHeader())
-                        .DELETE()
-                        .build();
-
-                try {
-                    HttpResponse<String> response = httpClient.send(xboxFriendRequest, HttpResponse.BodyHandlers.ofString());
-                    if (response.statusCode() == 200 || response.statusCode() == 204) {
-                        // The friend was removed successfully so remove them from the list
-                        toRemove.remove(entry.getKey());
-
-                        // Let the user know we removed a friend
-                        logger.info("Removed " + entry.getValue() + " (" + entry.getKey() + ") as a friend");
-
-                        sessionManager.storageManager().playerHistory().clear(entry.getKey());
-
-                        // Remove the user from the cache
-                        lastFriendCache.removeIf(p -> p.xuid.equals(entry.getKey()));
-                    } else if (response.statusCode() == 429) {
-                        // The friend wasn't removed successfully so get the retry after header
-                        Optional<String> header = response.headers().firstValue("Retry-After");
-                        if (header.isPresent()) {
-                            retryAfter = Integer.parseInt(header.get());
-                        }
-
-                        // Log the error
-                        logger.debug("Failed to remove " + entry.getValue() + " (" + entry.getKey() + ") as a friend: (" + response.statusCode() + ") " + response.body());
-
-                        // Break out of the loop, so we don't try to remove more friends
-                        break;
-                    } else {
-                        logger.warn("Failed to remove " + entry.getValue() + " (" + entry.getKey() + ") as a friend: (" + response.statusCode() + ") " + response.body());
-                    }
-                } catch (IOException | InterruptedException e) {
-                    logger.error("Failed to remove " + entry.getValue() + " (" + entry.getKey() + ") as a friend: " + e.getMessage());
-                    break;
-                }
-            }
+        try {
+            retryAfter = Math.max(processAdds(), processRemoves());
+        } catch (RuntimeException e) {
+            logger.error("Failed to process the friend changes", e);
         }
 
         // If we still have friends to add or remove then schedule another run after the retry after time
@@ -482,7 +305,171 @@ public class FriendManager {
                 delay = failed ? MIN_RETRY_SECONDS : 0;
             }
 
-            internalScheduledFuture = sessionManager.scheduledThread().schedule(this::internalProcess, delay, TimeUnit.SECONDS);
+            try {
+                synchronized (this) {
+                    internalScheduledFuture = sessionManager.scheduledThread().schedule(this::internalProcess, delay, TimeUnit.SECONDS);
+                }
+            } catch (RejectedExecutionException e) {
+                // The account was stopped
+            }
+        }
+    }
+
+    /**
+     * Send the queued friend adds to Xbox
+     *
+     * @return The seconds Xbox asked to wait before the next request, or -1 if it did not ask
+     */
+    private int processAdds() {
+        // Create a copy of the list to iterate over, so we don't get a concurrent modification exception
+        for (Map.Entry<String, String> entry : new HashMap<>(toAdd).entrySet()) {
+            String friend = entry.getValue() + " (" + entry.getKey() + ")";
+
+            try {
+                HttpRequest xboxFriendRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(Constants.FRIEND.formatted(entry.getKey())))
+                    .header("Authorization", sessionManager.xboxToken())
+                    .PUT(HttpRequest.BodyPublishers.noBody())
+                    .build();
+
+                HttpResponse<String> response = httpClient.send(xboxFriendRequest, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() == 200) {
+                    // The request was successful so remove them from the list
+                    toAdd.remove(entry.getKey());
+
+                    FriendAddResponse addResponse = Constants.GSON.fromJson(response.body(), FriendAddResponse.class);
+                    if (addResponse.isFriend) {
+                        // Let the user know we added a friend
+                        logger.info("Added " + friend + " as a friend");
+                        sendInvite(entry.getKey());
+
+                        // Start their expiry period now. Without a record the expiry check
+                        // would not see them until the next restart
+                        try {
+                            sessionManager.storageManager().playerHistory().lastSeen(entry.getKey(), Instant.now());
+                        } catch (IOException e) {
+                            logger.failure("Failed to record when " + friend + " was added", e);
+                        }
+
+                        // Add the user to the cache
+                        List<PeopleResponse.Person> cache = lastFriendCache();
+                        if (cache.stream().noneMatch(p -> p.xuid.equals(entry.getKey()))) {
+                            PeopleResponse.Person person = new PeopleResponse.Person();
+                            person.xuid = entry.getKey();
+                            person.gamertag = entry.getValue();
+                            person.isFriend = true;
+                            cache.add(person);
+                        }
+                    } else {
+                        // They hadn't sent us a request so we sent them one
+                        logger.info("Sent a friend request to " + friend);
+                    }
+                } else if (response.statusCode() == 429) {
+                    logger.debug("Failed to add " + friend + " as a friend: (" + response.statusCode() + ") " + response.body());
+
+                    // Stop here, so we don't try to add more friends
+                    return retryAfter(response);
+                } else {
+                    FriendModifyResponse modifyResponse = Constants.GSON.fromJson(response.body(), FriendModifyResponse.class);
+
+                    // 1011 - The requested friend operation was forbidden.
+                    // 1015 - An invalid request was attempted.
+                    // 1028 - The attempted People request was rejected because it would exceed the People list limit.
+                    // 1039 - Request could not be completed due to another request taking precedence.
+                    // 1049 - Target user privacy settings do not allow friend requests to be received.
+
+                    if (modifyResponse != null && modifyResponse.code() == 1028) {
+                        logger.error("The friend list is full, unable to add " + friend + " as a friend");
+
+                        // Nothing else can be added so clear the list
+                        toAdd.clear();
+                        return -1;
+                    } else if (modifyResponse != null && (modifyResponse.code() == 1011 || modifyResponse.code() == 1049)) {
+                        // The friend wasn't added successfully so remove them from the list
+                        // This seems to happen in some cases, I assume from the user blocking us or having account restrictions
+                        toAdd.remove(entry.getKey());
+
+                        // Decline their friend request so we don't keep trying to accept it
+                        try {
+                            declineFriendRequest(entry.getKey());
+                        } catch (IOException | InterruptedException e) {
+                            logger.debug("Failed to decline friend request from " + friend + ": " + e.getMessage());
+                        }
+
+                        logger.warn("Unable to add " + friend + " as a friend due to restrictions on their account");
+                        sessionManager.notificationManager().sendFriendRestrictionNotification(entry.getValue(), entry.getKey());
+                    } else {
+                        logger.warn("Failed to add " + friend + " as a friend, retrying in " + MIN_RETRY_SECONDS + " seconds: (" + response.statusCode() + ") " + response.body());
+                    }
+                }
+            } catch (JsonParseException | IOException | InterruptedException e) {
+                logger.failure("Failed to add " + friend + " as a friend, retrying in " + MIN_RETRY_SECONDS + " seconds", e);
+                return -1;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * Send the queued friend removals to Xbox. Xbox limits them separately from adds, so
+     * this runs even after an add hit the rate limit.
+     *
+     * @return The seconds Xbox asked to wait before the next request, or -1 if it did not ask
+     */
+    private int processRemoves() {
+        // Create a copy of the list to iterate over, so we don't get a concurrent modification exception
+        for (Map.Entry<String, String> entry : new HashMap<>(toRemove).entrySet()) {
+            String friend = entry.getValue() + " (" + entry.getKey() + ")";
+
+            try {
+                HttpRequest xboxFriendRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(Constants.FRIEND.formatted(entry.getKey())))
+                    .header("Authorization", sessionManager.xboxToken())
+                    .DELETE()
+                    .build();
+
+                HttpResponse<String> response = httpClient.send(xboxFriendRequest, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() == 200 || response.statusCode() == 204) {
+                    // The friend was removed successfully so remove them from the list
+                    toRemove.remove(entry.getKey());
+
+                    // Let the user know we removed a friend
+                    logger.info("Removed " + friend + " as a friend");
+
+                    try {
+                        sessionManager.storageManager().playerHistory().clear(entry.getKey());
+                    } catch (IOException e) {
+                        logger.failure("Failed to clear the history of " + friend, e);
+                    }
+
+                    // Remove the user from the cache
+                    lastFriendCache().removeIf(p -> p.xuid.equals(entry.getKey()));
+                } else if (response.statusCode() == 429) {
+                    logger.debug("Failed to remove " + friend + " as a friend: (" + response.statusCode() + ") " + response.body());
+
+                    // Stop here, so we don't try to remove more friends
+                    return retryAfter(response);
+                } else {
+                    logger.warn("Failed to remove " + friend + " as a friend, retrying in " + MIN_RETRY_SECONDS + " seconds: (" + response.statusCode() + ") " + response.body());
+                }
+            } catch (IOException | InterruptedException e) {
+                logger.failure("Failed to remove " + friend + " as a friend, retrying in " + MIN_RETRY_SECONDS + " seconds", e);
+                return -1;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * @return The seconds from the Retry-After header of a response, or -1 if it has none
+     */
+    private static int retryAfter(HttpResponse<String> response) {
+        try {
+            return response.headers().firstValue("Retry-After").map(Integer::parseInt).orElse(-1);
+        } catch (NumberFormatException e) {
+            return -1;
         }
     }
 
@@ -491,16 +478,16 @@ public class FriendManager {
      *
      * @param xuid The XUID of the user to target
      */
-    private void declineFriendRequest(String xuid) throws Exception {
+    private void declineFriendRequest(String xuid) throws IOException, InterruptedException {
         HttpRequest declineRequest = HttpRequest.newBuilder()
             .uri(URI.create(Constants.FRIEND.formatted(xuid)))
-            .header("Authorization", sessionManager.getTokenHeader())
+            .header("Authorization", sessionManager.xboxToken())
             .DELETE()
             .build();
 
         HttpResponse<String> response = httpClient.send(declineRequest, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() != 200 && response.statusCode() != 204) {
-            throw new RuntimeException(response.statusCode() + ": " + response.body());
+            throw new IOException(response.statusCode() + ": " + response.body());
         }
     }
 
@@ -511,17 +498,19 @@ public class FriendManager {
      * @return The last friend cache
      */
     public List<PeopleResponse.Person> lastFriendCache() {
-        if (lastFriendCache == null) {
+        List<PeopleResponse.Person> cache = lastFriendCache;
+        if (cache == null) {
             try {
                 // If the cache is empty then get the current friends from Xbox Live
-                lastFriendCache = get();
+                cache = get();
             } catch (XboxFriendsException e) {
-                logger.error("Failed to get friends from Xbox Live", e);
-                lastFriendCache = new ArrayList<>();
+                logger.failure("Failed to get the friend list", e);
+                cache = new CopyOnWriteArrayList<>();
+                lastFriendCache = cache;
             }
         }
 
-        return lastFriendCache;
+        return cache;
     }
 
     /**
@@ -536,7 +525,7 @@ public class FriendManager {
             // Get the pending friend requests
             HttpRequest friendRequests = HttpRequest.newBuilder()
                 .uri(Constants.FRIEND_REQUESTS)
-                .header("Authorization", sessionManager.getTokenHeader())
+                .header("Authorization", sessionManager.xboxToken())
                 .header("x-xbl-contract-version", "7")
                 .header("accept-language", "en-GB")
                 .GET()
@@ -562,6 +551,9 @@ public class FriendManager {
                 }
             }
         } catch (JsonParseException | IOException | InterruptedException e) {
+            logger.failure("Failed to accept friend requests, retrying on the next check", e);
+        } catch (RuntimeException e) {
+            // An exception that escapes would end the periodic check for good
             logger.error("Failed to accept friend requests", e);
         }
     }
@@ -592,7 +584,7 @@ public class FriendManager {
 
             HttpRequest sendInvite = HttpRequest.newBuilder()
                 .uri(Constants.CREATE_HANDLE)
-                .header("Authorization", sessionManager.getTokenHeader())
+                .header("Authorization", sessionManager.xboxToken())
                 .header("x-xbl-contract-version", "107")
                 .POST(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(createHandleContent)))
                 .build();
@@ -600,7 +592,7 @@ public class FriendManager {
             HttpResponse<String> inviteResponse = httpClient.send(sendInvite, HttpResponse.BodyHandlers.ofString());
             logger.debug(inviteResponse.body());
         } catch (IOException | InterruptedException e) {
-            logger.error("Failed to send invite to " + xuid + ": " + e.getMessage());
+            logger.failure("Failed to send an invite to " + xuid, e);
         }
     }
 }

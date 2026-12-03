@@ -44,7 +44,11 @@ public interface Logger {
             // Only happens while shutting down
             debug(message + ": interrupted");
         } else if (cause instanceof IOException || cause instanceof TimeoutException || cause instanceof BroadcastException) {
-            String reason = cause.getMessage();
+            // Some exceptions have no message of their own, so take the first one down the chain
+            String reason = null;
+            for (Throwable t = cause; t != null && (reason == null || reason.isBlank()); t = t.getCause()) {
+                reason = t.getMessage();
+            }
             warn(message + ": " + (reason == null || reason.isBlank() ? cause.getClass().getSimpleName() : reason));
             debug(getStackTrace(ex));
         } else {

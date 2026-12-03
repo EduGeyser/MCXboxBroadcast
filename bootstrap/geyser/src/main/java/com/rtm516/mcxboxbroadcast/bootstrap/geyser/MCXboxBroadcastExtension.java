@@ -151,7 +151,7 @@ public class MCXboxBroadcastExtension implements Extension, BroadcastSource {
         try {
             config = ConfigLoader.loadConfig(configFile);
         } catch (IOException e) {
-            logger.error("Failed to load config, extension will not start!", e);
+            logger.failure("Failed to load config, extension will not start!", e);
             this.disable();
             return;
         }

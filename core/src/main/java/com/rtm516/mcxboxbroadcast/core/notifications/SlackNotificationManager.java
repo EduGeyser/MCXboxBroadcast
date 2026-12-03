@@ -25,12 +25,10 @@ public class SlackNotificationManager extends BaseNotificationManager {
                 .POST(HttpRequest.BodyPublishers.ofString("{\"text\": \"" + message.replace("\n", "\\n") + "\"}"))
                 .build();
 
-        // TODO When moving to Java 21 use try-with-resources
-        HttpClient httpClient = HttpClient.newHttpClient();
-        try {
+        try (HttpClient httpClient = HttpClient.newHttpClient()) {
             httpClient.send(request, HttpResponse.BodyHandlers.discarding());
         } catch (IOException | InterruptedException e) {
-            logger.error("Failed to send a slack notification: %s".formatted(message), e);
+            logger.failure("Failed to send the notification to the webhook", e);
         }
     }
 }

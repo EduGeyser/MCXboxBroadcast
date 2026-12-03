@@ -14,15 +14,25 @@ import net.raphimc.minecraftauth.util.MinecraftAuth4To5Migrator;
 import net.raphimc.minecraftauth.util.http.exception.InformativeHttpRequestException;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 
+/**
+ * The sign-in of one account
+ */
 public class AuthManager {
+    // How long to wait after an abandoned sign-in before asking again with a new code
+    private static final Duration SIGN_IN_COOLDOWN = Duration.ofMinutes(5);
+
     private final NotificationManager notificationManager;
     private final StorageManager storageManager;
     private final Logger logger;
 
-    private BedrockAuthManager authManager;
+    private volatile BedrockAuthManager authManager;
     private Runnable onDeviceTokenRefreshCallback;
+    private Instant lastAbandonedSignIn = Instant.MIN;
 
     /**
      * Create an instance of AuthManager
@@ -35,112 +45,114 @@ public class AuthManager {
         this.notificationManager = notificationManager;
         this.storageManager = storageManager;
         this.logger = logger;
-
-        this.authManager = null;
     }
 
     /**
-     * Follow the auth flow to get the Xbox token and store it
+     * Sign in with the saved sign-in if there is one. Otherwise ask the user to enter a code
+     * and wait until they did, which blocks until the code expires.
+     *
+     * @return True if the account is signed in
+     * @throws AgeVerificationException If Xbox wants an age verification for the account
      */
-    private void initialise(boolean isReauth) {
+    public synchronized boolean signIn() {
         HttpClient httpClient = MinecraftAuth.createHttpClient();
 
-        // Try to load xboxToken from cache.json if is not already loaded
-        if (authManager == null) {
-            try {
-                String cacheData = storageManager.cache();
-                if (!cacheData.isBlank()) {
-                    JsonObject json = JsonParser.parseString(cacheData).getAsJsonObject();
-                    
-                    // v4
-                    if (!json.has("_saveVersion")) {
-                        logger.info("Migrating auth data from v4 to v5...");
-                        try {
-                            json = MinecraftAuth4To5Migrator.migrateBedrockSave(json);
-                        } catch (Throwable e) {
-                            logger.error("Failed to migrate auth data", e);
-                            json = null; // Force re-login
-                        }
+        try {
+            BedrockAuthManager manager = loadSavedSignIn(httpClient);
+
+            if (manager != null) {
+                try {
+                    refreshTokens(manager);
+                } catch (IOException e) {
+                    if (!isExpiredGrant(e)) {
+                        throw e;
                     }
 
-                    if (json != null) {
-                        authManager = BedrockAuthManager.fromJson(httpClient, Constants.BEDROCK_VERSION, json);
-                    }
+                    logger.warn("The saved sign-in is no longer valid, a new sign-in is needed");
+                    manager = null;
                 }
-            } catch (Exception e) {
-                logger.error("Failed to load cache.json", e);
+            }
+
+            if (manager == null) {
+                manager = signInWithCode(httpClient);
+            }
+
+            use(manager);
+            return true;
+        } catch (InterruptedException e) {
+            // The account was stopped or removed while it waited for the code
+            Thread.currentThread().interrupt();
+            logger.info("Sign-in cancelled");
+        } catch (TimeoutException e) {
+            lastAbandonedSignIn = Instant.now();
+            logger.error("The sign-in code expired before anyone used it");
+        } catch (IOException e) {
+            if (isExpiredGrant(e)) {
+                logger.error("Xbox rejected the new sign-in as well. Sign in with username and password, not a passwordless method");
+            } else {
+                logger.failure("Failed to sign in", e);
             }
         }
+        return false;
+    }
 
+    private BedrockAuthManager loadSavedSignIn(HttpClient httpClient) {
         try {
-            // Login if not already loaded
-            if (authManager == null) {
-                // Explicitly define the callback to assist type inference for the generic T
-                Consumer<MsaDeviceCode> deviceCodeCallback = msaDeviceCode -> {
-                    logger.info("To sign in, use a web browser to open the page " + msaDeviceCode.getVerificationUri() + " and enter the code " + msaDeviceCode.getUserCode() + " to authenticate.");
-                    notificationManager.sendSessionExpiredNotification(msaDeviceCode.getVerificationUri(), msaDeviceCode.getUserCode());
-                };
-
-                authManager = BedrockAuthManager.create(httpClient, Constants.BEDROCK_VERSION)
-                        .login(DeviceCodeMsaAuthService::new, deviceCodeCallback);
+            String cacheData = storageManager.cache();
+            if (cacheData.isBlank()) {
+                return null;
             }
 
-            // Ensure tokens are fresh
-            refreshTokens();
+            JsonObject json = JsonParser.parseString(cacheData).getAsJsonObject();
 
-            // Set up listener for saving
-            authManager.getChangeListeners().add(this::saveToCache);
-            saveToCache();
-
-            // Setup device token refresh callback
-            if (onDeviceTokenRefreshCallback != null) {
-                authManager.getXblDeviceToken().getChangeListeners().add(onDeviceTokenRefreshCallback::run);
-            }
-        } catch (Exception e) {
-            // Dont log age verification errors as they are handled elsewhere
-            if (e instanceof AgeVerificationException) {
-                return;
+            // v4
+            if (!json.has("_saveVersion")) {
+                logger.info("Migrating auth data from v4 to v5...");
+                json = MinecraftAuth4To5Migrator.migrateBedrockSave(json);
             }
 
-            // The login was cancelled, such as by removing the account
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-                logger.info("Login cancelled");
-                return;
-            }
-
-            if (e.getMessage() != null && e.getMessage().contains("invalid_grant")) {
-                if (isReauth) {
-                    // Already cleared cache and re-ran device code, still invalid_grant
-                    logger.error("Re-auth still failed with invalid_grant. Sign in with username and password, not a passwordless method.", e);
-                    return;
-                }
-
-                logger.warn("Auth grant expired, clearing cache and re-authenticating...");
-
-                // Clear any cache and ignore errors
-                try {
-                    storageManager.cache("");
-                } catch (IOException ignored) {}
-
-                // Clear the auth manager and restart the initialise process
-                authManager = null;
-                initialise(true);
-                return;
-            }
-
-            logger.error("Failed to get/refresh auth token", e);
+            return BedrockAuthManager.fromJson(httpClient, Constants.BEDROCK_VERSION, json);
+        } catch (Throwable e) {
+            logger.error("Failed to load the saved sign-in from cache.json, a new sign-in is needed", e);
+            return null;
         }
     }
 
-    private void refreshTokens() throws IOException, AgeVerificationException {
+    private BedrockAuthManager signInWithCode(HttpClient httpClient) throws IOException, InterruptedException, TimeoutException {
+        // Explicitly define the callback to assist type inference for the generic T
+        Consumer<MsaDeviceCode> deviceCodeCallback = msaDeviceCode -> {
+            logger.info("To sign in, use a web browser to open the page " + msaDeviceCode.getVerificationUri() + " and enter the code " + msaDeviceCode.getUserCode() + " to authenticate.");
+            notificationManager.sendSessionExpiredNotification(msaDeviceCode.getVerificationUri(), msaDeviceCode.getUserCode());
+        };
+
+        BedrockAuthManager manager = BedrockAuthManager.create(httpClient, Constants.BEDROCK_VERSION)
+            .login(DeviceCodeMsaAuthService::new, deviceCodeCallback);
+        refreshTokens(manager);
+        return manager;
+    }
+
+    /**
+     * Make a signed-in manager the current one and keep its tokens saved
+     */
+    private void use(BedrockAuthManager manager) {
+        this.authManager = manager;
+
+        manager.getChangeListeners().add(this::saveToCache);
+        saveToCache();
+
+        if (onDeviceTokenRefreshCallback != null) {
+            manager.getXblDeviceToken().getChangeListeners().add(onDeviceTokenRefreshCallback::run);
+        }
+    }
+
+    private void refreshTokens(BedrockAuthManager manager) throws IOException, AgeVerificationException {
         try {
             // Requesting up-to-date tokens will automatically refresh them if expired
-            authManager.getXboxLiveXstsToken().getUpToDate();
-            authManager.getPlayFabToken().getUpToDate();
-            authManager.getXboxUserProfile().getUpToDate();
+            manager.getXboxLiveXstsToken().getUpToDate();
+            manager.getPlayFabToken().getUpToDate();
+            manager.getXboxUserProfile().getUpToDate();
         } catch (InformativeHttpRequestException e) {
-            if (e.getMessage().contains("agecheck")) {
+            if (e.getMessage() != null && e.getMessage().contains("agecheck")) {
                 throw new AgeVerificationException("Authentication failed due to age verification requirement", e);
             } else {
                 throw e; // Rethrow if it's a different error
@@ -148,11 +160,18 @@ public class AuthManager {
         }
     }
 
+    /**
+     * @return True if Xbox no longer accepts the saved sign-in, so only a new sign-in helps
+     */
+    private static boolean isExpiredGrant(IOException e) {
+        return e.getMessage() != null && e.getMessage().contains("invalid_grant");
+    }
+
     private void saveToCache() {
         try {
             storageManager.cache(BedrockAuthManager.toJson(authManager).toString());
         } catch (Exception e) {
-            logger.error("Failed to save auth cache", e);
+            logger.failure("Failed to save the sign-in to cache.json", e);
         }
     }
 
@@ -164,41 +183,62 @@ public class AuthManager {
     }
 
     /**
-     * Get the authenticated BedrockAuthManager.
-     * Initializes the manager if it hasn't been already.
+     * Get the manager with tokens that are valid now. If Xbox no longer accepts the saved
+     * sign-in, this asks for a new one like {@link #signIn()} and blocks until it is done.
      *
-     * @return The BedrockAuthManager, or null if the sign-in failed or was cancelled
+     * @return The BedrockAuthManager
+     * @throws IOException If the account is not signed in or the tokens could not be refreshed
      */
-    public BedrockAuthManager getManager() {
-        if (authManager == null) {
-            initialise(false);
-        }
-
-        if (authManager == null) {
-            return null;
+    public BedrockAuthManager getManager() throws IOException {
+        BedrockAuthManager manager = authManager;
+        if (manager == null) {
+            throw new IOException("The account is not signed in");
         }
 
         try {
-            // Ensure we have fresh tokens
-            refreshTokens();
+            refreshTokens(manager);
+            return manager;
+        } catch (AgeVerificationException e) {
+            throw new IOException("Xbox requires an age verification for this account", e);
         } catch (IOException e) {
-            logger.error("Failed to refresh tokens", e);
-            // Try to re-initialize (force login if refresh failed fatally)
-            initialise(false);
+            if (!isExpiredGrant(e)) {
+                throw e;
+            }
         }
-        return authManager;
+
+        return signInAgain(manager);
     }
 
-    public String getPlayfabSessionTicket() {
-        if (authManager == null) {
-            initialise(false);
+    /**
+     * @param expired The manager whose sign-in Xbox no longer accepts
+     */
+    private synchronized BedrockAuthManager signInAgain(BedrockAuthManager expired) throws IOException {
+        // Another thread signed in again while this one waited
+        if (authManager != expired) {
+            return authManager;
         }
+
+        // Every caller would otherwise ask for a sign-in of its own, one code after the other
+        if (Instant.now().isBefore(lastAbandonedSignIn.plus(SIGN_IN_COOLDOWN))) {
+            throw new IOException("The saved sign-in is no longer valid and nobody has signed in again yet");
+        }
+
+        logger.warn("The saved sign-in is no longer valid, a new sign-in is needed");
+
+        // Without the saved sign-in the next attempt asks for a code
         try {
-            return authManager.getPlayFabToken().getUpToDate().getSessionTicket();
-        } catch (IOException e) {
-            logger.error("Failed to get PlayFab session ticket", e);
-            return null;
+            storageManager.cache("");
+        } catch (IOException ignored) {
         }
+
+        try {
+            if (!signIn()) {
+                throw new IOException("The saved sign-in is no longer valid and the new sign-in did not finish");
+            }
+        } catch (AgeVerificationException e) {
+            throw new IOException("Xbox requires an age verification for this account", e);
+        }
+        return authManager;
     }
 
     /**

@@ -5,7 +5,9 @@ import com.rtm516.mcxboxbroadcast.core.models.ws.MessageType;
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.handshake.ServerHandshake;
 
+import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -25,9 +27,9 @@ public class RtaWebsocketClient extends WebSocketClient {
      *
      * @param sessionManager The session manager this websocket is for
      */
-    public RtaWebsocketClient(SessionManager sessionManager) {
+    public RtaWebsocketClient(SessionManager sessionManager) throws IOException {
         super(Constants.RTA_WEBSOCKET);
-        addHeader("Authorization", sessionManager.getTokenHeader());
+        addHeader("Authorization", sessionManager.xboxToken());
         this.sessionManager = sessionManager;
         this.xuid = sessionManager.getXuid();
         this.logger = sessionManager.logger();
@@ -98,7 +100,13 @@ public class RtaWebsocketClient extends WebSocketClient {
                 Map<String, Object> data = (Map<String, Object>) parts[2];
                 if (data.getOrDefault("NotificationType", "").equals("IncomingFriendRequestCountChanged")) {
                     logger.debug("RTA Websocket [" + connectionId + "] friend request: " + message);
-                    sessionManager.friendManager().acceptPendingFriendRequests();
+
+                    // Keep this thread free, a join waits on it for the nonce below
+                    try {
+                        sessionManager.scheduledThread().execute(sessionManager.friendManager()::acceptPendingFriendRequests);
+                    } catch (RejectedExecutionException e) {
+                        // The account was stopped
+                    }
                 }
 
                 // Check for a session update
@@ -106,7 +114,7 @@ public class RtaWebsocketClient extends WebSocketClient {
                     try {
                         sessionManager.updateNonces();
                     } catch (SessionUpdateException e) {
-                        logger.error("RTA Websocket [" + connectionId + "] failed to update session nonces: " + e.getMessage(), e);
+                        logger.failure("Failed to give a joining player their nonce, they will not be able to join", e);
                     }
                 }
 
@@ -138,6 +146,7 @@ public class RtaWebsocketClient extends WebSocketClient {
      **/
     @Override
     public void onError(Exception ex) {
-        logger.error("RTA Websocket [" + connectionId + "] error: " + ex.getMessage(), ex);
+        // The next session update notices a dead websocket and reconnects
+        logger.failure("The websocket connection to Xbox failed", ex);
     }
 }
