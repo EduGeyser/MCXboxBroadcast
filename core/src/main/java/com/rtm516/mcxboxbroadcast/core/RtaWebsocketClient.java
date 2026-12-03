@@ -20,6 +20,7 @@ public class RtaWebsocketClient extends WebSocketClient {
     private final Logger logger;
     private final String xuid;
     private boolean isFirstConnection = true;
+    private volatile boolean shutdown;
     private CompletableFuture<String> connectionIdFuture = new CompletableFuture<>();
 
     /**
@@ -49,6 +50,15 @@ public class RtaWebsocketClient extends WebSocketClient {
     }
 
     /**
+     * Close the websocket for good. A plain close() does nothing while the websocket is still
+     * connecting, which would leave it open once the connect finishes.
+     */
+    public void shutdown() {
+        shutdown = true;
+        close();
+    }
+
+    /**
      * When the web socket connects send the request for the connection ID
      *
      * @see WebSocketClient#onOpen(ServerHandshake)
@@ -57,6 +67,11 @@ public class RtaWebsocketClient extends WebSocketClient {
      */
     @Override
     public void onOpen(ServerHandshake serverHandshake) {
+        if (shutdown) {
+            close();
+            return;
+        }
+
         send("[1,1,\"https://sessiondirectory.xboxlive.com/connections/\"]");
     }
 

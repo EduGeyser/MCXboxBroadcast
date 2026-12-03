@@ -97,6 +97,11 @@ public class FileStorageManager implements StorageManager {
     }
 
     @Override
+    public boolean hasSubSession(String id) {
+        return Files.exists(Paths.get(cacheFolder, id));
+    }
+
+    @Override
     public File screenshot() {
         return new File(screenshotPath);
     }

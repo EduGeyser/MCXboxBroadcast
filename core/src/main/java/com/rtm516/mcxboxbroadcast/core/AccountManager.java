@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
@@ -41,7 +42,7 @@ public class AccountManager {
 
     // Accounts added by command that have not signed in yet. They are only saved once they
     // have, so an abandoned sign-in leaves nothing behind
-    private final Set<String> unsaved = ConcurrentHashMap.newKeySet();
+    private final Map<String, SessionManager> unsaved = new ConcurrentHashMap<>();
 
     /**
      * @param storageManager The storage of the data folder
@@ -66,7 +67,12 @@ public class AccountManager {
         create(ROOT_ACCOUNT).start();
 
         for (String id : savedIds()) {
-            create(id).start();
+            // One account with unusable files must not keep the others from starting
+            try {
+                create(id).start();
+            } catch (RuntimeException e) {
+                logger.error("Failed to start account " + id, e);
+            }
         }
     }
 
@@ -93,27 +99,39 @@ public class AccountManager {
             return;
         }
 
-        if (accounts.containsKey(id)) {
+        if (accounts.containsKey(id) || savedIds().contains(id)) {
             logger.error("An account with the ID " + id + " already exists");
             return;
         }
 
-        unsaved.add(id);
-        SessionManager account = create(id);
+        // Files that were there before, such as a restored sign-in, are not this attempt's to delete
+        boolean hadFiles = storageManager.hasSubSession(id);
+
+        SessionManager account;
+        try {
+            account = create(id);
+        } catch (RuntimeException e) {
+            logger.error("Failed to add account " + id, e);
+            return;
+        }
+        unsaved.put(id, account);
 
         logger.info("Starting the sign-in for account " + id);
         account.start().thenAccept(signedIn -> {
-            // Removed while it was signing in
-            if (!unsaved.remove(id)) {
+            // Removed while it was signing in. The check is for this attempt, a later one may
+            // use the same ID
+            if (!unsaved.remove(id, account)) {
                 return;
             }
 
             if (signedIn) {
-                saveIds();
+                updateSavedIds(ids -> ids.add(id));
             } else {
                 accounts.remove(id, account);
                 account.stop();
-                deleteStorage(id, account);
+                if (!hadFiles) {
+                    deleteStorage(id, account);
+                }
                 logger.warn("Account " + id + " did not finish signing in, so it was not added");
             }
         });
@@ -125,16 +143,31 @@ public class AccountManager {
      * @param id The ID of the account to remove
      */
     public void removeAccount(String id) {
-        SessionManager account = id.equals(ROOT_ACCOUNT) ? null : accounts.remove(id);
-        if (account == null) {
+        if (!VALID_ID.matcher(id).matches() && !savedIds().contains(id)) {
             logger.error("There is no account with the ID " + id);
             return;
         }
 
+        SessionManager account = accounts.remove(id);
         unsaved.remove(id);
-        account.stop();
-        deleteStorage(id, account);
-        saveIds();
+
+        // An account that failed to start is saved but not running
+        boolean wasSaved = updateSavedIds(ids -> ids.remove(id));
+        if (account == null && !wasSaved) {
+            logger.error("There is no account with the ID " + id);
+            return;
+        }
+
+        if (account != null) {
+            account.stop();
+            deleteStorage(id, account);
+        } else {
+            try {
+                storageManager.subSession(id).cleanup();
+            } catch (IOException | RuntimeException e) {
+                logger.failure("Failed to delete the files of account " + id, e);
+            }
+        }
 
         logger.info("Removed account " + id);
     }
@@ -153,7 +186,7 @@ public class AccountManager {
                 messages.add(" - ID: " + (entry.getKey().equals(ROOT_ACCOUNT) ? "none (data folder root)" : entry.getKey()));
                 if (account.isSignedIn()) {
                     messages.add("   Gamertag: " + account.getGamertag());
-                    messages.add("   Friends: " + account.socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS);
+                    messages.add("   Friends: " + account.friendCount());
                 } else {
                     messages.add("   Not signed in");
                 }
@@ -209,15 +242,24 @@ public class AccountManager {
         return ids;
     }
 
-    private synchronized void saveIds() {
-        Set<String> ids = new TreeSet<>(accounts.keySet());
-        ids.remove(ROOT_ACCOUNT);
-        ids.removeAll(unsaved);
+    /**
+     * Change the saved list of account IDs. The list on disk is the truth, not the running
+     * accounts, so an account that failed to start stays saved.
+     *
+     * @param update The change to make, which returns true if it changed the list
+     * @return True if the list changed
+     */
+    private synchronized boolean updateSavedIds(Predicate<Set<String>> update) {
+        Set<String> ids = savedIds();
+        if (!update.test(ids)) {
+            return false;
+        }
 
         try {
             storageManager.subSessions(Constants.GSON.toJson(ids));
         } catch (JsonParseException | IOException e) {
             logger.failure("Failed to save the account list", e);
         }
+        return true;
     }
 }

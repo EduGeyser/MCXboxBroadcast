@@ -21,7 +21,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -36,19 +35,21 @@ public class FriendManager {
     private final HttpClient httpClient;
     private final Logger logger;
     private final SessionManager sessionManager;
+    private final CoreConfig.FriendSyncConfig config;
     private final Map<String, String> toAdd;
     private final Map<String, String> toRemove;
 
-    // Read and changed from the account's threads and its websocket thread
+    // The friends as of the last fetch, kept up to date with what this manager adds and
+    // removes. Null until a fetch worked. Read and changed from the account's threads and its
+    // websocket thread
     private volatile List<PeopleResponse.Person> lastFriendCache;
     private Future<?> internalScheduledFuture;
-    private boolean initialInvite;
-    private boolean autoFriend = true;
 
-    public FriendManager(HttpClient httpClient, Logger logger, SessionManager sessionManager) {
+    public FriendManager(HttpClient httpClient, Logger logger, SessionManager sessionManager, CoreConfig.FriendSyncConfig config) {
         this.httpClient = httpClient;
         this.logger = logger;
         this.sessionManager = sessionManager;
+        this.config = config;
 
         this.toAdd = new ConcurrentHashMap<>();
         this.toRemove = new ConcurrentHashMap<>();
@@ -120,12 +121,12 @@ public class FriendManager {
     public void remove(String xuid, String gamertag) {
         // Try and get the gamertag from the cache if it wasn't provided
         if (gamertag == null) {
-            Optional<PeopleResponse.Person> foundFriend = lastFriendCache().stream().filter(person -> person.xuid.equals(xuid)).findFirst();
-            if (foundFriend.isPresent()) {
-                gamertag = foundFriend.get().gamertag;
-            } else {
-                gamertag = "Unknown";
-            }
+            List<PeopleResponse.Person> cache = lastFriendCache;
+            gamertag = cache == null ? "Unknown" : cache.stream()
+                .filter(person -> person.xuid.equals(xuid))
+                .map(person -> person.gamertag)
+                .findFirst()
+                .orElse("Unknown");
         }
 
         // Remove the user from the add list (if they are on it)
@@ -138,16 +139,19 @@ public class FriendManager {
         callInternalProcess();
     }
 
-    public void init(CoreConfig.FriendSyncConfig friendSyncConfig) {
-        autoFriend = friendSyncConfig.autoFriend();
-
-        // Initialize the auto friend sync if enabled
-        initAutoFriend(friendSyncConfig);
+    /**
+     * Start the periodic friend work. Call this once the account has its session.
+     */
+    public void init() {
+        // Accept friend requests on a timer too. The websocket only reports them while it is connected
+        if (config.autoFriend()) {
+            sessionManager.scheduledThread().scheduleWithFixedDelay(this::acceptPendingFriendRequests, config.updateInterval(), config.updateInterval(), TimeUnit.SECONDS);
+        }
 
         // Accept any pending friend requests if enabled incase we got any while offline
         acceptPendingFriendRequests();
 
-        if (!friendSyncConfig.expiry().enabled()) return;
+        if (!config.expiry().enabled()) return;
 
         StorageManager.PlayerHistoryStorage playerHistory = sessionManager.storageManager().playerHistory();
         if (playerHistory.isFirstRun()) {
@@ -161,7 +165,9 @@ public class FriendManager {
             }
         } else {
             try {
-                Set<String> friendXuids = lastFriendCache().stream().map(person -> person.xuid).collect(Collectors.toUnmodifiableSet());
+                // If the friend list can't be fetched, leave the history alone. An empty list
+                // would make every record look like it belongs to a player that is no friend
+                Set<String> friendXuids = friends().stream().map(person -> person.xuid).collect(Collectors.toUnmodifiableSet());
                 Set<String> historyXuids = playerHistory.all().keySet();
 
                 // Remove any players from history that are no longer friends
@@ -177,23 +183,25 @@ public class FriendManager {
                         playerHistory.lastSeen(xuid, Instant.now());
                     }
                 }
-            } catch (IOException e) {
+            } catch (XboxFriendsException | IOException e) {
                 logger.failure("Failed to clean up the player history", e);
             }
         }
 
-        sessionManager.scheduledThread().scheduleWithFixedDelay(() -> expireFriends(friendSyncConfig, playerHistory), 10, friendSyncConfig.expiry().check(), TimeUnit.SECONDS);
+        sessionManager.scheduledThread().scheduleWithFixedDelay(() -> expireFriends(playerHistory), 10, config.expiry().check(), TimeUnit.SECONDS);
     }
 
     /**
      * Remove the friends that have not joined through this account for the configured time
      */
-    private void expireFriends(CoreConfig.FriendSyncConfig friendSyncConfig, StorageManager.PlayerHistoryStorage playerHistory) {
+    private void expireFriends(StorageManager.PlayerHistoryStorage playerHistory) {
         try {
+            // Without the friend list every record would look like it belongs to a player that
+            // is no friend, so a failed fetch skips this check
             Map<String, String> xuidGamertagMap = new HashMap<>();
-            lastFriendCache().forEach(person -> xuidGamertagMap.put(person.xuid, person.gamertag));
+            friends().forEach(person -> xuidGamertagMap.put(person.xuid, person.gamertag));
 
-            Instant cutoff = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(friendSyncConfig.expiry().days()));
+            Instant cutoff = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(config.expiry().days()));
             Map<String, Instant> history = playerHistory.all();
             int expired = 0;
             int strangers = 0;
@@ -219,23 +227,11 @@ public class FriendManager {
             }
 
             logger.debug("Checked " + history.size() + " tracked players against " + xuidGamertagMap.size() + " friends with cutoff " + cutoff + ": " + expired + " expired, " + strangers + " not friends");
-        } catch (IOException e) {
+        } catch (XboxFriendsException | IOException e) {
             logger.failure("Failed to check for expired friends, retrying on the next check", e);
         } catch (RuntimeException e) {
             // An exception that escapes would end the periodic check for good
             logger.error("Failed to check for expired friends", e);
-        }
-    }
-
-    /**
-     * Set up a scheduled task to accept friend requests
-     *
-     * @param friendSyncConfig The config to use for the auto friend sync
-     */
-    private void initAutoFriend(CoreConfig.FriendSyncConfig friendSyncConfig) {
-        this.initialInvite = friendSyncConfig.initialInvite();
-        if (friendSyncConfig.autoFriend()) {
-            sessionManager.scheduledThread().scheduleWithFixedDelay(this::acceptPendingFriendRequests, friendSyncConfig.updateInterval(), friendSyncConfig.updateInterval(), TimeUnit.SECONDS);
         }
     }
 
@@ -352,8 +348,8 @@ public class FriendManager {
                         }
 
                         // Add the user to the cache
-                        List<PeopleResponse.Person> cache = lastFriendCache();
-                        if (cache.stream().noneMatch(p -> p.xuid.equals(entry.getKey()))) {
+                        List<PeopleResponse.Person> cache = lastFriendCache;
+                        if (cache != null && cache.stream().noneMatch(p -> p.xuid.equals(entry.getKey()))) {
                             PeopleResponse.Person person = new PeopleResponse.Person();
                             person.xuid = entry.getKey();
                             person.gamertag = entry.getValue();
@@ -444,7 +440,10 @@ public class FriendManager {
                     }
 
                     // Remove the user from the cache
-                    lastFriendCache().removeIf(p -> p.xuid.equals(entry.getKey()));
+                    List<PeopleResponse.Person> cache = lastFriendCache;
+                    if (cache != null) {
+                        cache.removeIf(p -> p.xuid.equals(entry.getKey()));
+                    }
                 } else if (response.statusCode() == 429) {
                     logger.debug("Failed to remove " + friend + " as a friend: (" + response.statusCode() + ") " + response.body());
 
@@ -492,32 +491,19 @@ public class FriendManager {
     }
 
     /**
-     * Get the last friend cache
-     * This is the list of friends we got from the last get request
-     *
-     * @return The last friend cache
+     * @return The cached friends, fetched first if no fetch has worked yet
+     * @throws XboxFriendsException If there is no cache and the fetch failed
      */
-    public List<PeopleResponse.Person> lastFriendCache() {
+    private List<PeopleResponse.Person> friends() throws XboxFriendsException {
         List<PeopleResponse.Person> cache = lastFriendCache;
-        if (cache == null) {
-            try {
-                // If the cache is empty then get the current friends from Xbox Live
-                cache = get();
-            } catch (XboxFriendsException e) {
-                logger.failure("Failed to get the friend list", e);
-                cache = new CopyOnWriteArrayList<>();
-                lastFriendCache = cache;
-            }
-        }
-
-        return cache;
+        return cache != null ? cache : get();
     }
 
     /**
      * Accept any pending friend requests if auto friend is enabled
      */
     public void acceptPendingFriendRequests() {
-        if (!autoFriend) {
+        if (!config.autoFriend()) {
             return;
         }
 
@@ -565,7 +551,7 @@ public class FriendManager {
      */
     public void sendInvite(String xuid) {
         // Only invite if enabled
-        if (!initialInvite) {
+        if (!config.initialInvite()) {
             return;
         }
 

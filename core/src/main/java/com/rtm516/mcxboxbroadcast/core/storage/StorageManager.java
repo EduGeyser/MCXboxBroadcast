@@ -20,6 +20,11 @@ public interface StorageManager {
 
     StorageManager subSession(String id);
 
+    /**
+     * @return True if there are stored files for the sub-session, without creating any
+     */
+    boolean hasSubSession(String id);
+
     File screenshot();
 
     void cleanup() throws IOException;

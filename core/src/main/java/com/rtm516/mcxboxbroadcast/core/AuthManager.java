@@ -51,10 +51,11 @@ public class AuthManager {
      * Sign in with the saved sign-in if there is one. Otherwise ask the user to enter a code
      * and wait until they did, which blocks until the code expires.
      *
-     * @return True if the account is signed in
+     * @return True if the account is signed in, false if the sign-in was abandoned or cancelled
+     * @throws IOException If the sign-in failed for a reason that can pass, so trying again later can work
      * @throws AgeVerificationException If Xbox wants an age verification for the account
      */
-    public synchronized boolean signIn() {
+    public synchronized boolean signIn() throws IOException {
         HttpClient httpClient = MinecraftAuth.createHttpClient();
 
         try {
@@ -93,7 +94,7 @@ public class AuthManager {
             } else if (isExpiredGrant(e)) {
                 logger.error("Xbox rejected the new sign-in as well. Sign in with username and password, not a passwordless method");
             } else {
-                logger.failure("Failed to sign in", e);
+                throw e;
             }
         }
         return false;

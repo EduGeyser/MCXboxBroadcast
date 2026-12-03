@@ -73,6 +73,9 @@ public class SessionManager {
     private volatile RtaWebsocketClient rtaWebsocket;
     private ExpandedSessionInfo sessionInfo;
     private String lastSessionResponse;
+    // True while the account's activity points at the current session, which is what makes
+    // friends see it. While it is false, every update tries to publish the activity again
+    private boolean activityPublished;
     // Replaced sessions that still have to be closed and left
     private final List<RetiringSession> retiringSessions = new ArrayList<>();
 
@@ -103,7 +106,7 @@ public class SessionManager {
         this.executor = Executors.newScheduledThreadPool(2, new NamedThreadFactory("MCXboxBroadcast " + name));
 
         this.authManager = new AuthManager(notificationManager, storageManager, this.logger);
-        this.friendManager = new FriendManager(httpClient, this.logger, this);
+        this.friendManager = new FriendManager(httpClient, this.logger, this, config.friendSync());
         this.galleryManager = new GalleryManager(httpClient, this.logger, this);
     }
 
@@ -116,22 +119,7 @@ public class SessionManager {
      */
     public CompletableFuture<Boolean> start() {
         CompletableFuture<Boolean> signedIn = new CompletableFuture<>();
-        try {
-            executor.execute(() -> {
-                boolean success = false;
-                try {
-                    success = signIn();
-                } catch (RuntimeException e) {
-                    logger.error("Failed to sign in", e);
-                } finally {
-                    signedIn.complete(success);
-                }
-
-                if (success) {
-                    createFirstSession(FIRST_RETRY_SECONDS);
-                }
-            });
-        } catch (RejectedExecutionException e) {
+        if (!schedule(() -> signIn(signedIn, FIRST_RETRY_SECONDS), 0)) {
             signedIn.complete(false);
         }
         return signedIn;
@@ -146,28 +134,49 @@ public class SessionManager {
 
         RtaWebsocketClient websocket = rtaWebsocket;
         if (websocket != null) {
-            websocket.close();
+            websocket.shutdown();
         }
 
         storageManager.close();
     }
 
-    private boolean signIn() {
+    /**
+     * Sign in, and keep trying while the reason for a failure can pass, such as Xbox being
+     * unreachable while the server starts
+     *
+     * @param signedIn Completed once the sign-in worked or failed for good
+     * @param retrySeconds How long to wait before the next attempt if this one fails
+     */
+    private void signIn(CompletableFuture<Boolean> signedIn, long retrySeconds) {
+        boolean success = false;
         try {
-            if (!authManager.signIn()) {
-                // The auth manager logged why
-                return false;
-            }
+            // On false the auth manager logged why
+            success = authManager.signIn();
         } catch (AgeVerificationException e) {
             logger.error("Xbox requires an age verification for this account. Sign in at xbox.com and complete it, then restart.");
             logger.error("You can skip the verification there and keep using the account, but some features may not work correctly.");
-            return false;
+        } catch (IOException e) {
+            if (!stopped) {
+                logger.failure("Failed to sign in, retrying in " + retrySeconds + " seconds", e);
+            }
+            if (!schedule(() -> signIn(signedIn, Math.min(retrySeconds * 2, MAX_RETRY_SECONDS)), retrySeconds)) {
+                signedIn.complete(false);
+            }
+            return;
+        } catch (RuntimeException e) {
+            logger.error("Failed to sign in", e);
         }
 
-        logger.info("Signed in as " + getGamertag() + " (" + getXuid() + ") with " + socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS + " friends");
+        if (success) {
+            logger.info("Signed in as " + getGamertag() + " (" + getXuid() + ") with " + friendCount() + " friends");
+            checkPrivacySettings();
+        }
 
-        checkPrivacySettings();
-        return true;
+        signedIn.complete(success);
+
+        if (success) {
+            createFirstSession(FIRST_RETRY_SECONDS);
+        }
     }
 
     /**
@@ -209,17 +218,22 @@ public class SessionManager {
 
         logger.info("Created the Xbox session");
 
-        // A new device token makes Xbox forget the websocket connection the session is bound to
-        authManager.setOnDeviceTokenRefreshCallback(() -> {
+        // A new device token makes Xbox forget the websocket connection the session is bound to.
+        // The auth library calls this while it holds the lock of the token, and creating a session
+        // needs both a token and the session lock. Doing that here could deadlock with an update
+        // that holds the session lock and waits for the token, so it runs afterwards
+        authManager.setOnDeviceTokenRefreshCallback(() -> schedule(() -> {
             try {
                 logger.debug("Device token refreshed, recreating session...");
                 synchronized (sessionLock) {
                     createSession();
                 }
             } catch (SessionCreationException | SessionUpdateException e) {
-                logger.failure("Failed to recreate the session after a device token refresh, retrying on the next update", e);
+                if (!stopped) {
+                    logger.failure("Failed to recreate the session after a device token refresh, retrying on the next update", e);
+                }
             }
-        });
+        }, 0));
 
         try {
             int interval = config.session().updateInterval();
@@ -227,7 +241,7 @@ public class SessionManager {
 
             setShowcaseImage();
             updatePresence();
-            friendManager.init(config.friendSync());
+            friendManager.init();
         } catch (RejectedExecutionException e) {
             // The account was stopped
         } catch (RuntimeException e) {
@@ -241,8 +255,11 @@ public class SessionManager {
     private void createSession() throws SessionCreationException, SessionUpdateException {
         sessionInfo.setXuid(getXuid());
 
+        // Xbox drops the activity of an account whose connection is gone
+        activityPublished = false;
+
         if (rtaWebsocket != null) {
-            rtaWebsocket.close();
+            rtaWebsocket.shutdown();
         }
         try {
             rtaWebsocket = new RtaWebsocketClient(this);
@@ -253,7 +270,7 @@ public class SessionManager {
 
         // stop() may have run before the new websocket was in place
         if (stopped) {
-            rtaWebsocket.close();
+            rtaWebsocket.shutdown();
             throw new SessionCreationException("The account was stopped");
         }
 
@@ -263,7 +280,7 @@ public class SessionManager {
             // The connect is asynchronous, so the socket can still open after this
             // timeout. Close it, otherwise the next connection check sees an open
             // socket without a registered connection as healthy and never retries.
-            rtaWebsocket.close();
+            rtaWebsocket.shutdown();
 
             String reason = switch (e) {
                 case TimeoutException _ -> "Xbox did not answer on the websocket within " + Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds() + " seconds";
@@ -273,16 +290,16 @@ public class SessionManager {
             throw new SessionCreationException(reason, e);
         }
 
-        publishSession();
+        pushSession();
+        publishActivity();
     }
 
     /**
-     * Write the session to Xbox and point the account's activity at it, which is what makes
-     * friends see it. Callers hold the session lock.
+     * Point the account's activity at the current session, which is what makes friends see
+     * it. Xbox removes the activity that pointed at an earlier session. Callers hold the
+     * session lock.
      */
-    private void publishSession() throws SessionCreationException, SessionUpdateException {
-        pushSession();
-
+    private void publishActivity() throws SessionUpdateException {
         CreateHandleRequest createHandleContent = new CreateHandleRequest(
             1,
             "activity",
@@ -305,14 +322,16 @@ public class SessionManager {
 
             createHandleResponse = httpClient.send(createHandleRequest, HttpResponse.BodyHandlers.ofString());
         } catch (IOException | InterruptedException e) {
-            throw new SessionCreationException("Failed to create the activity handle: " + e.getMessage(), e);
+            throw new SessionUpdateException("Failed to create the activity handle: " + e.getMessage(), e);
         }
 
         lastSessionResponse = createHandleResponse.body();
 
         if (createHandleResponse.statusCode() != 200 && createHandleResponse.statusCode() != 201) {
-            throw new SessionCreationException("Xbox rejected the activity handle with status " + createHandleResponse.statusCode() + ": " + createHandleResponse.body());
+            throw new SessionUpdateException("Xbox rejected the activity handle with status " + createHandleResponse.statusCode() + ": " + createHandleResponse.body());
         }
+
+        activityPublished = true;
     }
 
     /**
@@ -380,11 +399,14 @@ public class SessionManager {
             synchronized (sessionLock) {
                 sessionInfo.updateSessionInfo(serverInfo, getGamertag());
 
-                if (reconnectIfNeeded()) {
-                    return;
+                if (!reconnectIfNeeded()) {
+                    CreateSessionResponse session = pushSession();
+                    if (!activityPublished) {
+                        publishActivity();
+                    }
+                    replaceSessionIfFull(session);
                 }
 
-                replaceSessionIfFull(pushSession());
                 retireSessions();
             }
         } catch (SessionUpdateException e) {
@@ -453,61 +475,85 @@ public class SessionManager {
         nonces.clear();
 
         try {
-            publishSession();
-        } catch (SessionCreationException | SessionUpdateException e) {
-            // Keep serving the old session, the next update tries again
+            pushSession();
+        } catch (SessionUpdateException e) {
+            // Nothing points at the new session yet. Keep serving the old one, the next update
+            // tries again
             sessionInfo.setSessionId(oldSessionId);
             nonces.putAll(oldNonces);
             throw new SessionUpdateException("The session has " + members + "/30 members and creating a new one failed: " + e.getMessage(), e);
         }
 
+        // From here on the new session is the current one, even if publishing the activity
+        // fails. A request that timed out may still have reached Xbox, so going back could
+        // leave friends joining a session that nobody answers. The next update publishes the
+        // activity again instead
+        activityPublished = false;
+        retiringSessions.add(new RetiringSession(oldSessionId, oldNonces));
+
         logger.info("Moved to a new session because the old one had " + members + "/30 members. Players in the old session keep playing");
 
-        retiringSessions.add(new RetiringSession(oldSessionId, oldNonces));
-        retireSessions();
+        publishActivity();
     }
 
     /**
      * A replaced session on its way out
-     *
-     * @param sessionId The ID of the session
-     * @param nonces The nonces of its members
      */
-    private record RetiringSession(String sessionId, Map<String, String> nonces) {
+    private static final class RetiringSession {
+        // Xbox may be unreachable or limiting requests for a while, but not for this long
+        private static final int MAX_ATTEMPTS = 20;
+
+        private final String sessionId;
+        private final Map<String, String> nonces;
+        private boolean closed;
+        private int attempts;
+
+        private RetiringSession(String sessionId, Map<String, String> nonces) {
+            this.sessionId = sessionId;
+            this.nonces = nonces;
+        }
     }
 
     /**
      * Close the replaced sessions and leave them. Nobody answers joins in a session without
-     * this account, so it must not stay joinable. A session that could not be reached stays
-     * queued for the next update. Callers hold the session lock.
+     * this account, so it must not stay joinable. A session where this fails stays queued
+     * for the next update. Callers hold the session lock.
      */
     private void retireSessions() {
+        // Until the activity points at the new session, friends still find the old one
+        if (!activityPublished) {
+            return;
+        }
+
         Iterator<RetiringSession> iterator = retiringSessions.iterator();
         while (iterator.hasNext()) {
             RetiringSession retiring = iterator.next();
             try {
-                // Closing stops new members. Only a member can write to a session, so this
-                // has to happen before leaving
-                boolean hidden = config.session().hideOldSessions();
-                CreateSessionResponse session = parseSession(putSession(retiring.sessionId(), Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, retiring.nonces(), true, hidden))));
+                if (!retiring.closed) {
+                    // Closing stops new members. Only a member can write to a session, so this
+                    // has to happen before leaving
+                    boolean hidden = config.session().hideOldSessions();
+                    CreateSessionResponse session = parseSession(putSession(retiring.sessionId, Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, retiring.nonces, true, hidden))));
 
-                // A player that got in just before the close still waits for a nonce
-                if (syncNonces(session, retiring.nonces())) {
-                    putSession(retiring.sessionId(), Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, retiring.nonces(), true, hidden)));
+                    // A player that got in just before the close still waits for a nonce
+                    if (syncNonces(session, retiring.nonces)) {
+                        putSession(retiring.sessionId, Constants.GSON.toJson(new CreateSessionRequest(sessionInfo, retiring.nonces, true, hidden)));
+                    }
+
+                    retiring.closed = true;
                 }
 
                 // A member leaves by setting itself to null. Gson would drop the null, so the
                 // body is written by hand
-                putSession(retiring.sessionId(), "{\"members\":{\"me\":null}}");
+                putSession(retiring.sessionId, "{\"members\":{\"me\":null}}");
 
-                logger.debug("Closed and left the old session " + retiring.sessionId());
+                logger.debug("Closed and left the old session " + retiring.sessionId);
                 iterator.remove();
             } catch (SessionUpdateException e) {
-                if (e.getCause() instanceof IOException) {
-                    logger.failure("Failed to close the old session " + retiring.sessionId() + ", retrying on the next update", e);
+                if (++retiring.attempts < RetiringSession.MAX_ATTEMPTS) {
+                    logger.failure("Failed to close the old session " + retiring.sessionId + ", retrying on the next update", e);
                 } else {
-                    // Xbox rejected the write, so trying again would not help
-                    logger.failure("Failed to close the old session " + retiring.sessionId(), e);
+                    logger.failure("Failed to close the old session " + retiring.sessionId + " and giving up after " + retiring.attempts + " attempts", e);
                     iterator.remove();
                 }
             }
@@ -543,7 +589,15 @@ public class SessionManager {
 
             // Only update the session properties if something changed
             if (syncNonces(session, nonces)) {
-                replaceSessionIfFull(pushSession());
+                CreateSessionResponse updated = pushSession();
+
+                // The joining player has their nonce at this point
+                try {
+                    replaceSessionIfFull(updated);
+                    retireSessions();
+                } catch (SessionUpdateException e) {
+                    logger.failure("Failed to move to a new session, retrying on the next update", e);
+                }
             }
         }
     }
@@ -666,13 +720,16 @@ public class SessionManager {
     }
 
     /**
-     * Run a task later on the account's thread, unless the account stopped in the meantime
+     * Run a task later on the account's thread
+     *
+     * @return False if the account was stopped, so the task will not run
      */
-    private void schedule(Runnable task, long delaySeconds) {
+    private boolean schedule(Runnable task, long delaySeconds) {
         try {
             executor.schedule(task, delaySeconds, TimeUnit.SECONDS);
+            return true;
         } catch (RejectedExecutionException e) {
-            // The account was stopped
+            return false;
         }
     }
 
@@ -720,15 +777,29 @@ public class SessionManager {
                 .GET()
                 .build();
 
-            SocialSummaryResponse summary = Constants.GSON.fromJson(httpClient.send(socialSummaryRequest, HttpResponse.BodyHandlers.ofString()).body(), SocialSummaryResponse.class);
-            if (summary != null) {
-                return summary;
+            HttpResponse<String> response = httpClient.send(socialSummaryRequest, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                // An error body would parse as a summary with zero friends
+                logger.warn("Failed to get the friend count, Xbox answered with status " + response.statusCode());
+            } else {
+                SocialSummaryResponse summary = Constants.GSON.fromJson(response.body(), SocialSummaryResponse.class);
+                if (summary != null) {
+                    return summary;
+                }
             }
         } catch (JsonParseException | IOException | InterruptedException e) {
             logger.failure("Failed to get the friend count", e);
         }
 
         return new SocialSummaryResponse(-1, -1, -1, false, false, false, false, "", -1, false, -1, -1, -1, "");
+    }
+
+    /**
+     * @return The number of friends out of the possible number, as text for the log
+     */
+    public String friendCount() {
+        int friends = socialSummary().targetFriendCount();
+        return (friends < 0 ? "unknown" : friends) + "/" + Constants.MAX_FRIENDS;
     }
 
     /**
